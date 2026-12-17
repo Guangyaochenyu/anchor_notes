@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Anchor Notes</string>
+    <string name="hello_anchor_notes">Hello World, Anchor Notes.</string>
+</resources>
