@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">Anchor Notes</string>
     <string name="hello_anchor_notes">Hello World, Anchor Notes.</string>
+    <string name="mic_icon_desc">麦克风</string>
 </resources>

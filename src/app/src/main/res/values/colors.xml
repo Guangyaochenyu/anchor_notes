@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mic_button_enabled">#1976D2</color>
+    <color name="mic_button_pressed">#00C853</color>
+    <color name="mic_button_disabled">#9E9E9E</color>
+    <color name="transcript_background">#FFFFFF</color>
+    <color name="transcript_text">#212121</color>
+    <color name="model_label_text">#FFFFFF</color>
+    <color name="model_name_background">#E3E8EE</color>
+    <color name="model_name_text">#37474F</color>
+    <!-- 千问优化结果：确认过黑色、新增绿色、删除红色（配合删除线）、还没优化的原文灰色 -->
+    <color name="diff_confirmed">#000000</color>
+    <color name="diff_pending">#757575</color>
+    <color name="diff_insert">#1B8E3C</color>
+    <color name="diff_delete">#D32F2F</color>
+</resources>
