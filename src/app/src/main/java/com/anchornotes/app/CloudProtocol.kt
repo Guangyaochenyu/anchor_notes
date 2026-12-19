@@ -8,13 +8,15 @@ import kotlin.math.roundToInt
 /** 云端接口的地址、模型和密钥。密钥只写在 local.properties，编译进 BuildConfig，源码里不出现。 */
 internal object CloudConfig {
 
-    const val DEFAULT_ENDPOINT = "https://api.minimax.cn/v1/text/chatcompletion_v2"
-    const val DEFAULT_MODEL = "MiniMax-M4"
+    /** 没指定模型时用的地址和模型：M3 在这个地址上关得掉思考。 */
+    const val DEFAULT_ENDPOINT = SynthModels.CHAT
+    const val DEFAULT_MODEL = "MiniMax-M3"
     const val DEFAULT_ASR_ENDPOINT = "https://api.minimax.cn/v1/speech_to_text"
     const val DEFAULT_ASR_MODEL = "asr-1.0"
 
     val apiKey: String get() = BuildConfig.MINIMAX_API_KEY.trim()
-    val endpoint: String get() = BuildConfig.MINIMAX_ENDPOINT.trim().ifEmpty { DEFAULT_ENDPOINT }
+    /** 文本模型地址的覆盖：留空就按模型规格里的地址。 */
+    val endpoint: String get() = BuildConfig.MINIMAX_ENDPOINT.trim()
     val model: String get() = BuildConfig.MINIMAX_MODEL.trim().ifEmpty { DEFAULT_MODEL }
     val asrEndpoint: String get() = BuildConfig.MINIMAX_ASR_ENDPOINT.trim().ifEmpty { DEFAULT_ASR_ENDPOINT }
     val asrModel: String get() = BuildConfig.MINIMAX_ASR_MODEL.trim().ifEmpty { DEFAULT_ASR_MODEL }

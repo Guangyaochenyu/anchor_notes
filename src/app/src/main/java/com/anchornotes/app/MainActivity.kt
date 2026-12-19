@@ -17,11 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
-import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.method.ScrollingMovementMethod
-import android.text.style.ForegroundColorSpan
-import android.text.style.StrikethroughSpan
 import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -31,6 +27,7 @@ import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -38,27 +35,8 @@ import kotlin.math.roundToInt
 /** 打包进 APK 的视频。 */
 internal const val VIDEO_ASSET = "a.mp4"
 
-/** 三栏各自是什么：前两栏是离线模型各识别八次再交给 M4 优化，第三栏是云端语音识别再优化。 */
-private class Column(val title: String, val sub: String, val name: String)
-
-/**
- * 一栏的识别部分：一组引擎（离线模型八路，云端一路）和各路的文本。
- * 优化部分由这一栏的 [SynthSession] 负责，文本框显示的就是会话渲染出来的对比结果。
- */
-private class Lane(val spec: ModelSpec, val paths: List<PathSpec>) {
-    val engines = arrayOfNulls<AsrEngine>(paths.size.coerceAtLeast(1))
-    val texts = PathTexts(paths.size.coerceAtLeast(1))
-    lateinit var session: SynthSession
-
-    /** 视频转写线程：换一轮时要等上一轮退出再动模型。 */
-    var videoThread: Thread? = null
-
-    /** 这一轮这一栏是否已经收尾。 */
-    var done = false
-
-    /** 建起来了多少路。 */
-    fun ready(): Int = engines.count { it != null }
-}
+/** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
+internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 
 class MainActivity : Activity() {
 
@@ -66,39 +44,45 @@ class MainActivity : Activity() {
     private lateinit var videoView: SurfaceView
     private lateinit var seekBar: SeekBar
     private lateinit var statusPanel: StatusPanelView
-    private lateinit var boxes: Array<TextView>
+    private lateinit var box: TextView
+    private lateinit var modelNameView: TextView
+    private lateinit var synthBox: TextView
     private lateinit var micBar: View
-    private lateinit var micButtons: Array<View>
-    private lateinit var micIcons: Array<ImageView>
-
-    private val columns = arrayOf(
-        Column("模型 1", "八次识别 + 优化", "Zipformer 中英 · 识别八次 + MiniMax M4 优化"),
-        Column("模型 2", "八次识别 + 优化", "Zipformer 中文小模型 · 识别八次 + MiniMax M4 优化"),
-        Column("语音识别", "云端 + 优化", "MiniMax 语音识别 + MiniMax M4 优化"),
-    )
+    private lateinit var micButton: View
+    private lateinit var micIcon: ImageView
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // ---------- 三栏的识别组：两个离线模型各八路，加一个云端，常驻内存 ----------
+    // ---------- 识别：离线四路常驻内存；云端一路，联网时自动加入 ----------
 
-    private val lanes = arrayOf(
-        Lane(ModelCatalog.bilingual, ModelCatalog.eightPaths(ModelCatalog.bilingual)),
-        Lane(ModelCatalog.chinese, ModelCatalog.eightPaths(ModelCatalog.chinese)),
-        Lane(ModelCatalog.cloud, emptyList()),
-    )
+    private val paths = ModelCatalog.fourPaths(ModelCatalog.chinese)
+    private val offlineEngines = arrayOfNulls<AsrEngine>(paths.size)
+
+    @Volatile
+    private var cloudEngine: AsrEngine? = null
+
+    /** 各路文本：路 0 到 3 是离线四路，最后一路是云端。 */
+    private val pathTexts = PathTexts(paths.size + 1)
+    private val cloudPath = paths.size
+
+    /** 这一轮云端语音识别是否已经在转写。 */
+    private var cloudActive = false
 
     /** 模型加载完了才让播放或录音。 */
     @Volatile
     private var loadFinished = false
 
-    // ---------- MiniMax M4 优化：三栏各一个会话 ----------
+    // ---------- MiniMax M4 优化 ----------
 
     /** 构造时要用 applicationContext：Activity 还没 attach 时建不出来，所以放到 onCreate 里。 */
-    private lateinit var synthesizer: Synthesizer
+    private lateinit var m4Client: M4Client
+    private lateinit var subtitleService: SubtitleService
+    private var refineTask: RefineTask? = null
+    private var longTask: LongTask? = null
 
-    /** 各栏最新一次渲染好的内容：主线程只贴最新的，中间的版本直接跳过。 */
-    private val pendingRender by lazy { Array(columns.size) { AtomicReference<CharSequence?>(null) } }
-    private val renderPosted by lazy { Array(columns.size) { AtomicInteger(0) } }
+    /** 最新一次渲染好的两份内容：主线程只贴最新的，中间的版本直接跳过。 */
+    private val pendingRender by lazy { AtomicReference<Rendered?>(null) }
+    private val renderPosted by lazy { AtomicInteger(0) }
 
     // ---------- 视频 ----------
 
@@ -116,18 +100,22 @@ class MainActivity : Activity() {
     private var playbackMs = 0L
     private var userDragging = false
     private var transcribers: List<VideoTranscriber> = emptyList()
+    private var videoThread: Thread? = null
+
+    /** 这一轮云端转写器；联网时才起。 */
+    private var cloudTranscriber: VideoTranscriber? = null
 
     /** 每一轮转写一个编号；换一轮就加一，旧消息直接丢弃。 */
     @Volatile
     private var roundId = 0
 
-
-    /** 各栏最近一次的识别原文，线程收尾时用它定稿。 */
-    private val lastRaw = Array(columns.size) { "" }
+    /** 第一路最近一次的识别原文，线程收尾时用它定稿。 */
+    @Volatile
+    private var lastRaw = ""
 
     // ---------- 按住录音 ----------
 
-    private var heldIndex = -1
+    private var held = false
     private var captureStarted = false
     private var micFanout: EngineFanout? = null
 
@@ -162,52 +150,34 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        synthesizer = Synthesizer(this)
+        m4Client = M4Client(this)
 
         rootLayout = findViewById(R.id.root)
         videoView = findViewById(R.id.video_view)
         seekBar = findViewById(R.id.video_seek)
         statusPanel = findViewById(R.id.status_panel)
-        boxes = arrayOf(
-            findViewById(R.id.transcript_1),
-            findViewById(R.id.transcript_2),
-            findViewById(R.id.transcript_3),
-        )
+        box = findViewById(R.id.transcript)
+        modelNameView = findViewById(R.id.model_name)
+        synthBox = findViewById(R.id.synth_result)
         micBar = findViewById(R.id.mic_bar)
-        micButtons = arrayOf(
-            findViewById(R.id.mic_button_1),
-            findViewById(R.id.mic_button_2),
-            findViewById(R.id.mic_button_3),
-        )
-        micIcons = arrayOf(
-            findViewById(R.id.mic_icon_1),
-            findViewById(R.id.mic_icon_2),
-            findViewById(R.id.mic_icon_3),
-        )
-        check(boxes.size == columns.size) { "文本框数量与栏数不一致" }
+        micButton = findViewById(R.id.mic_button)
+        micIcon = findViewById(R.id.mic_icon)
 
-        for (i in lanes.indices) {
-            val lane = lanes[i]
-            lane.session = synthesizer.newSession(lane.texts) { spans -> onSessionSpans(i, spans) }
-        }
-
-        val nameIds = intArrayOf(R.id.model_name_1, R.id.model_name_2, R.id.model_name_3)
-        val titleIds = intArrayOf(R.id.model_title_1, R.id.model_title_2, R.id.model_title_3)
-        val subIds = intArrayOf(R.id.model_sub_1, R.id.model_sub_2, R.id.model_sub_3)
-        for (i in boxes.indices) {
-            // 只读文本框：内容可以滚动查看，但点它不会弹输入法
-            boxes[i].movementMethod = ScrollingMovementMethod()
-            findViewById<TextView>(nameIds[i]).text = columns[i].name
-            findViewById<TextView>(titleIds[i]).text = columns[i].title
-            findViewById<TextView>(subIds[i]).text = columns[i].sub
-            micButtons[i].setOnTouchListener { _, event -> onMicButtonTouch(i, event) }
-        }
+        // 只读文本框：内容可以滚动查看，但点它不会弹输入法
+        box.movementMethod = ScrollingMovementMethod()
+        synthBox.movementMethod = ScrollingMovementMethod()
+        subtitleService = SubtitleService(subtitleColors()) { marked, plain -> onSubtitle(marked, plain) }
+        subtitleService.start()
 
         rootLayout.videoView = videoView
         rootLayout.fillView = findViewById(R.id.transcript_area)
         setupVideo()
         excludeMicBarFromGestures()
+        micButton.setOnTouchListener { _, event -> onMicButtonTouch(event) }
+        // 点标题换文本处理用的模型
+        modelNameView.setOnClickListener { switchModel() }
 
+        updateLabels()
         updateButtonAppearance()
         if (!hasMicPermission()) {
             requestMicPermission()
@@ -218,13 +188,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        updateLabels()
         updateButtonAppearance()
         startMonitor()
     }
 
     override fun onPause() {
-        if (heldIndex >= 0) {
-            onRelease(heldIndex)
+        if (held) {
+            onRelease()
         }
         stopPlayback(drain = false)
         stopMonitor()
@@ -232,13 +203,15 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (heldIndex >= 0) {
-            onRelease(heldIndex)
+        if (held) {
+            onRelease()
         }
         stopMicCapture(discard = true)
         stopPlayback(drain = false)
         stopMonitor()
-        synthesizer.stop()
+        refineTask?.stop()
+        longTask?.stop()
+        subtitleService.stop()
         try {
             player.release()
         } catch (_: Throwable) {
@@ -248,15 +221,15 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
         }
         // 等用引擎的线程都退出后再释放模型；放到后台线程，别卡主线程
-        val engines = lanes.flatMap { it.engines.filterNotNull() }
-        val busy = lanes.map { it.videoThread }
-        for (lane in lanes) lane.engines.fill(null)
+        (cloudEngine as? CloudAsrEngine)?.onSegment = null
+        val engines = offlineEngines.filterNotNull() + listOfNotNull(cloudEngine)
+        val busy = videoThread
+        offlineEngines.fill(null)
+        cloudEngine = null
         Thread {
-            for (thread in busy) {
-                try {
-                    thread?.join()
-                } catch (_: InterruptedException) {
-                }
+            try {
+                busy?.join()
+            } catch (_: InterruptedException) {
             }
             for (engine in engines) {
                 try {
@@ -292,41 +265,63 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- 按钮外观 ----------
+    // ---------- 联网状态：决定跑几路，标题上写清楚 ----------
 
-    /** 没有权限或这一栏不可用时灰色；按住某个按钮时它绿色、另外两个锁定为灰色；其余情况全部蓝色。 */
-    private fun updateButtonAppearance() {
-        val granted = hasMicPermission()
-        for (i in micButtons.indices) {
-            val base = when {
-                !granted || !columnUsable(i) -> getColor(R.color.mic_button_disabled)
-                heldIndex < 0 -> getColor(R.color.mic_button_enabled)
-                heldIndex == i -> getColor(R.color.mic_button_pressed)
-                else -> getColor(R.color.mic_button_disabled)
-            }
-            micButtons[i].setBackgroundColor(base)
-            micIcons[i].setColorFilter(lighten(base))
-        }
-    }
-
-    /** 第三栏要联网；前两栏只要离线模型加载完就能用。 */
-    private fun columnUsable(index: Int): Boolean {
-        if (index != 2) return true
-        val engine = lanes[2].engines[0] as? CloudAsrEngine ?: return true
+    /** 云端语音识别能不能用：配了密钥、有网络。 */
+    private fun cloudReady(): Boolean {
+        val engine = cloudEngine as? CloudAsrEngine ?: return false
         return engine.available()
     }
 
-    /** 云端那一栏不可用的原因，直接写进文本框；可用或不是云端时返回 null。 */
-    private fun unavailableHint(index: Int): String? {
-        if (index != 2) return null
-        val engine = lanes[2].engines[0] as? CloudAsrEngine ?: return null
-        if (engine.available()) return null
-        return if (engine.configured()) "未联网，MiniMax 语音识别不可用" else "未配置 MiniMax 密钥"
+    /**
+     * 这一次用哪些引擎：离线只跑第一路；联网时四路全跑，云端语音识别自动加进来。
+     * 引擎在列表里的位置就是它的路号：前四路离线，最后一路云端。
+     */
+    private fun captureEngines(): List<AsrEngine> {
+        val out = ArrayList<AsrEngine>(paths.size + 1)
+        val online = cloudReady()
+        if (online) {
+            for (engine in offlineEngines) engine?.let { out.add(it) }
+            cloudEngine?.let { out.add(it) }
+        } else {
+            offlineEngines[0]?.let { out.add(it) }
+        }
+        return out
     }
 
-    private fun showUnavailableHint(index: Int) {
-        val hint = unavailableHint(index) ?: return
-        boxes[index].text = hint
+    private fun updateLabels() {
+        val online = cloudReady() && m4Client.online()
+        modelNameView.text = if (online) {
+            "Zipformer 中文 · 识别四次 + MiniMax 语音识别 + " + m4Client.modelName() + " 优化（点此换模型）"
+        } else {
+            "Zipformer 中文 · 离线：只识别一次"
+        }
+        findViewById<TextView>(R.id.model_title).text = "按住录音"
+        findViewById<TextView>(R.id.model_sub).text = if (online) "四次识别 + 云端 + 优化" else "离线：一次识别"
+    }
+
+    /**
+     * 文本处理用哪个模型：点一下标题就换下一个，界面上的标题跟着变。
+     * 默认是 MiniMax-M3 且关掉思考（最快）；M4、M2.5 走另一个接口，只把思考等级调到 low。
+     */
+    private fun switchModel() {
+        val next = SynthModels.next(m4Client.modelName())
+        m4Client.useModel(next)
+        updateLabels()
+        toast("文本处理模型：" + next)
+    }
+
+    // ---------- 按钮外观 ----------
+
+    /** 没权限时灰色；按住时绿色；其余蓝色。 */
+    private fun updateButtonAppearance() {
+        val base = when {
+            !hasMicPermission() -> getColor(R.color.mic_button_disabled)
+            held -> getColor(R.color.mic_button_pressed)
+            else -> getColor(R.color.mic_button_enabled)
+        }
+        micButton.setBackgroundColor(base)
+        micIcon.setColorFilter(lighten(base))
     }
 
     /**
@@ -464,18 +459,14 @@ class MainActivity : Activity() {
             return
         }
         // 麦克风录音和视频转写不同时进行
-        if (heldIndex >= 0) {
-            onRelease(heldIndex)
+        if (held) {
+            onRelease()
             stopMicCapture(discard = true)
         }
         val fromStart = completed
         if (fromStart) {
             completed = false
             seekTo(0)
-        }
-        // 每次开始播放前清空三栏，重新开始转写
-        for (i in boxes.indices) {
-            clearText(i)
         }
         val startMs = if (fromStart) 0L else player.currentPosition.toLong()
         playbackMs = startMs
@@ -538,250 +529,201 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- 转写 ----------
+
     /**
-     * 三栏同时开始转写：从 [startMs] 处解码音轨。
-     * 每一栏的音轨只解码一次，再分发给这一栏的各路去识别：前两栏各八路，第三栏是云端一路。
-     * 每一栏只有第一路的文本进会话，文本框显示的是会话渲染出来的对比结果。
+     * 开始转写：从 [startMs] 处解码音轨，音轨只解码一次，再分发给各路去识别。
+     * 离线只跑第一路；联网时四路全跑，云端语音识别也加进来。
+     * 只有第一路的文本进会话，文本框显示的是会话渲染出来的对比结果。
      */
     private fun startTranscription(startMs: Long) {
         val round = ++roundId
-        val list = ArrayList<VideoTranscriber>()
-        for (i in lanes.indices) {
-            val lane = lanes[i]
-            lane.texts.reset()
-            lane.done = false
-            val hint = unavailableHint(i)
-            if (hint != null) {
-                // 云端没联网：这一栏不转写，直接写出原因
-                boxes[i].text = hint
-                continue
-            }
-            val engines = lane.engines.filterNotNull()
-            if (engines.isEmpty()) {
-                toast(columns[i].title + " 的模型还没加载完")
-                continue
-            }
-            val source = try {
-                assets.openFd(VIDEO_ASSET)
-            } catch (t: Throwable) {
-                Log.e(TAG, "打不开视频资源：" + t.message)
-                null
-            } ?: continue
-            val fanout = EngineFanout(
-                engines,
-                { path, chunk, text -> if (round == roundId) lane.texts.recordChunk(path, chunk, text) },
-                { path, text -> onLaneText(i, round, path, text) },
-                { onLaneDone(i, round) },
-            )
-            val transcriber = VideoTranscriber(
-                source,
-                FanoutEngine(fanout),
-                startMs * 1000L,
-                { playbackMs },
-                // 文本由分发器按路回调
-                { _ -> },
-            )
-            val previous = lane.videoThread
-            val thread = Thread {
-                try {
-                    previous?.join()
-                } catch (_: InterruptedException) {
-                }
-                transcriber.run()
-            }.apply {
-                isDaemon = true
-                name = "video-asr-" + i
-            }
-            lane.videoThread = thread
-            thread.start()
-            list.add(transcriber)
+        pathTexts.reset()
+        clearText()
+        val engines = captureEngines()
+        if (engines.isEmpty()) {
+            toast("模型加载中…")
+            return
         }
-        transcribers = list
+        val source = try {
+            assets.openFd(VIDEO_ASSET)
+        } catch (t: Throwable) {
+            Log.e(TAG, "打不开视频资源：" + t.message)
+            null
+        } ?: return
+        cloudActive = engines.size > paths.size
+        val fanout = EngineFanout(
+            engines,
+            { path, chunk, text -> if (round == roundId) pathTexts.recordChunk(path, chunk, text) },
+            { path, text -> onPathText(round, path, text) },
+            { if (round == roundId) subtitleService.finish(lastRaw) },
+        )
+        val transcriber = VideoTranscriber(
+            source,
+            FanoutEngine(fanout),
+            startMs * 1000L,
+            { playbackMs },
+            // 文本由分发器按路回调
+            { _ -> },
+        )
+        val previous = videoThread
+        val thread = Thread {
+            try {
+                previous?.join()
+            } catch (_: InterruptedException) {
+            }
+            transcriber.run()
+        }.apply {
+            isDaemon = true
+            name = "video-asr"
+        }
+        videoThread = thread
+        thread.start()
+        transcribers = listOf(transcriber)
+        // 播放中盯着网络：中途联网了就把云端语音识别加进来
+        mainHandler.postDelayed(networkWatcher, NETWORK_CHECK_MS)
     }
 
     private fun stopTranscription(drain: Boolean) {
+        mainHandler.removeCallbacks(networkWatcher)
         transcribers.forEach { it.stop(drain) }
         transcribers = emptyList()
+        cloudTranscriber?.stop(drain)
+        cloudTranscriber = null
+        cloudActive = false
     }
 
-    /** 某一栏某一路的文本更新了（在转写线程里调用）：每一栏只有第一路要进会话。 */
-    private fun onLaneText(lane: Int, round: Int, path: Int, text: String) {
-        val target = lanes[lane]
-        if (round == roundId) target.texts.recordText(path, text)
-        mainHandler.post {
-            if (round != roundId || path != 0) return@post
-            lastRaw[lane] = text
-            target.session.update(text, false)
+    /** 播放中每两秒看一眼网络：联网了就把云端语音识别加进来，断网就停掉。 */
+    private val networkWatcher = object : Runnable {
+        override fun run() {
+            if (!isPlaying) return
+            val ready = cloudReady()
+            if (ready && !cloudActive) {
+                startCloudTranscription(roundId, playbackMs)
+            } else if (!ready && cloudActive) {
+                cloudTranscriber?.stop(drain = false)
+                cloudTranscriber = null
+                cloudActive = false
+                Log.i(TAG, "网络断开：云端语音识别停掉")
+            }
+            updateLabels()
+            mainHandler.postDelayed(this, NETWORK_CHECK_MS)
         }
     }
 
-    /** 某一栏收尾了（各路的尾部文本已经取回）：把这一栏的全文交给会话定稿。 */
-    private fun onLaneDone(lane: Int, round: Int) {
-        mainHandler.post {
-            if (round != roundId || lanes[lane].done) return@post
-            lanes[lane].done = true
-            lanes[lane].session.update(lastRaw[lane], true)
+    /** 中途联网：从当前播放位置起，单独起一路云端语音识别。 */
+    private fun startCloudTranscription(round: Int, startMs: Long) {
+        val cloud = cloudEngine ?: return
+        val source = try {
+            assets.openFd(VIDEO_ASSET)
+        } catch (t: Throwable) {
+            Log.e(TAG, "打不开视频资源：" + t.message)
+            null
+        } ?: return
+        val transcriber = VideoTranscriber(
+            source,
+            cloud,
+            startMs * 1000L,
+            { playbackMs },
+            { text -> if (round == roundId) pathTexts.recordText(cloudPath, text) },
+            { },
+            { chunk, text -> if (round == roundId) pathTexts.recordChunk(cloudPath, chunk, text) },
+        )
+        cloudTranscriber = transcriber
+        cloudActive = true
+        Thread { transcriber.run() }.apply {
+            isDaemon = true
+            name = "video-asr-cloud"
+            start()
         }
+        Log.i(TAG, "已联网：云端语音识别自动加入")
+    }
+
+    /** 某一路的文本更新了（在转写线程里调用）：只有第一路要进会话。 */
+    private fun onPathText(round: Int, path: Int, text: String) {
+        if (round != roundId) return
+        pathTexts.recordText(path, text)
+        if (path != 0) return
+        lastRaw = text
+        // 第一路的增量直接进字幕服务：这条路上没有网络，也没有模型排队
+        subtitleService.append(text)
     }
 
     // ---------- 文本框 ----------
 
-    /** 换一轮识别：清空文本框和这一栏的会话。 */
-    private fun clearText(index: Int) {
-        lastRaw[index] = ""
-        lanes[index].session.reset()
+    /** 字幕四种状态的颜色：确认过、没看过、新增、删除。 */
+    private fun subtitleColors(): IntArray = intArrayOf(
+        getColor(R.color.diff_confirmed),
+        getColor(R.color.diff_pending),
+        getColor(R.color.diff_insert),
+        getColor(R.color.diff_delete),
+    )
+
+    /** 换一轮识别：清空文本框和会话。 */
+    private fun clearText() {
+        lastRaw = ""
+        subtitleService.reset()
     }
 
+    /** 模型每次调用返回了什么、用了多久、有没有用上：只记日志，界面上不再显示。 */
+    private fun onSynthReport(report: SynthReport) {
+        val note = if (report.note.isEmpty()) "" else "（没用上：" + report.note + "）"
+        Log.i(TAG, "模型返回 " + report.tookMs + " ms" + note)
+    }
+
+
     /**
-     * 某一栏的内容更新了（在渲染线程里调用）：把对比结果拼成带样式的文本，再投递给主线程。
-     * 同一时刻每一栏只排一个渲染任务，中间的版本直接跳过——任务堆起来会拖慢界面和视频播放。
+     * 字幕服务渲染好了新内容（在服务线程里调用）：投递给主线程贴上去。
+     * [marked] 是带对比标注的那一份，贴在上半部分；[plain] 是只留修改后文字的那一份，贴在下半部分。
+     * 同一时刻只排一个渲染任务，中间的版本直接跳过——任务堆起来会拖慢界面和视频播放。
      */
-    private fun onSessionSpans(index: Int, spans: List<DiffSpan>) {
-        val built = try {
-            buildSpannable(spans)
-        } catch (t: Throwable) {
-            Log.w(TAG, "渲染准备失败：" + t.message)
-            return
-        }
-        pendingRender[index].set(built)
-        if (renderPosted[index].compareAndSet(0, 1)) {
+    private fun onSubtitle(marked: CharSequence, plain: CharSequence) {
+        // 两份内容绑在一起取：分两次取的话，中间可能插进新的一版，上下两半就对不上了
+        pendingRender.set(Rendered(marked, plain))
+        if (renderPosted.compareAndSet(0, 1)) {
             mainHandler.post {
-                renderPosted[index].set(0)
-                val latest = pendingRender[index].getAndSet(null) ?: return@post
-                applyText(index, latest)
+                renderPosted.set(0)
+                val latest = pendingRender.getAndSet(null) ?: return@post
+                applyText(box, latest.marked)
+                applyText(synthBox, latest.plain)
             }
         }
     }
 
     /**
-     * 把拼好的内容贴进文本框：新增绿色、删除红色加删除线。
-     * 文本框原本在底部就跟着滚到底，新内容出来时不会被顶出可视区域。
+     * 把拼好的内容贴进文本框。文本框原本在底部就跟着滚到底，新内容出来时不会被顶出可视区域。
      */
-    private fun applyText(index: Int, text: CharSequence) {
-        val hint = unavailableHint(index)
-        if (hint != null) {
-            // 云端那一栏不可用：不显示转写内容，直接写出原因（渲染是异步的，会盖掉先前的提示）
-            boxes[index].text = hint
-            return
-        }
-        val box = boxes[index]
-        val layout = box.layout
+    private fun applyText(view: TextView, text: CharSequence) {
+        val layout = view.layout
         val range = if (layout == null) {
             0
         } else {
-            layout.height + box.paddingTop + box.paddingBottom - box.height
+            layout.height + view.paddingTop + view.paddingBottom - view.height
         }
-        val follow = box.scrollY >= range - 1
-        box.setText(text, TextView.BufferType.SPANNABLE)
+        val follow = view.scrollY >= range - 1
+        view.setText(text, TextView.BufferType.SPANNABLE)
         if (follow) {
-            box.post {
-                val updated = box.layout ?: return@post
+            view.post {
+                val updated = view.layout ?: return@post
                 val bottom =
-                    updated.height + box.paddingTop + box.paddingBottom - box.height
-                box.scrollTo(0, bottom.coerceAtLeast(0))
+                    updated.height + view.paddingTop + view.paddingBottom - view.height
+                view.scrollTo(0, bottom.coerceAtLeast(0))
             }
-        }
-    }
-
-    private fun buildSpannable(spans: List<DiffSpan>): SpannableStringBuilder {
-        val builder = SpannableStringBuilder()
-        // 公式要跨片段找：模型常常只插入两头的 $，中间是保留的原文，甚至还有被删掉的字，
-        // 所以所有片段先拼成一整段再找公式，删掉的字照样红色加删除线显示。
-        val runText = StringBuilder()
-        val runOps = ArrayList<DiffOp>()
-        for (span in spans) {
-            runText.append(span.text)
-            repeat(span.text.length) { runOps.add(span.op) }
-        }
-        flushRun(builder, runText, runOps)
-        return builder
-    }
-
-    /** 把攒下来的一段文本渲染进文本框：公式在整段上找，颜色按原文位置逐段上。 */
-    private fun flushRun(
-        builder: SpannableStringBuilder,
-        runText: StringBuilder,
-        runOps: MutableList<DiffOp>,
-    ) {
-        if (runText.isEmpty()) return
-        val text = runText.toString()
-        for (ranged in LatexInline.splitRanged(text)) {
-            val start = builder.length
-            if (ranged.segment is LatexInline.Segment.Math) {
-                // 公式里被模型删掉的字不能显示出来：先把它们去掉，再按剩下的源码渲染
-                val kept = StringBuilder()
-                for (i in ranged.start until ranged.end) {
-                    if (runOps[i] != DiffOp.DELETE) kept.append(text[i])
-                }
-                LatexInline.append(builder, kept.toString())
-                val end = builder.length
-                if (end > start) paint(builder, majority(runOps, ranged.start, ranged.end), start, end)
-                continue
-            }
-            LatexInline.appendSegment(builder, ranged.segment)
-            val end = builder.length
-            if (end == start) continue
-            var from = start
-            var i = ranged.start
-            while (i < ranged.end && from < end) {
-                val op = runOps[i]
-                var j = i + 1
-                while (j < ranged.end && runOps[j] == op) j++
-                val to = (from + (j - i)).coerceAtMost(end)
-                paint(builder, op, from, to)
-                from = to
-                i = j
-            }
-        }
-        runText.setLength(0)
-        runOps.clear()
-    }
-
-    /** 一段原文里占多数的状态（删掉的字不算）：公式整段上色时用。 */
-    private fun majority(ops: List<DiffOp>, start: Int, end: Int): DiffOp {
-        val counts = HashMap<DiffOp, Int>()
-        for (i in start until end.coerceAtMost(ops.size)) {
-            if (ops[i] == DiffOp.DELETE) continue
-            counts[ops[i]] = (counts[ops[i]] ?: 0) + 1
-        }
-        var best = DiffOp.KEEP
-        var bestCount = -1
-        for ((op, count) in counts) {
-            if (count > bestCount) {
-                best = op
-                bestCount = count
-            }
-        }
-        return best
-    }
-
-    /** 上色：确认过的黑色、没看过的灰色、新增绿色、删除红色加删除线。 */
-    private fun paint(builder: SpannableStringBuilder, op: DiffOp, start: Int, end: Int) {
-        if (end <= start) return
-        val color = when (op) {
-            DiffOp.KEEP -> getColor(R.color.diff_confirmed)
-            DiffOp.PENDING -> getColor(R.color.diff_pending)
-            DiffOp.INSERT -> getColor(R.color.diff_insert)
-            DiffOp.DELETE -> getColor(R.color.diff_delete)
-        }
-        builder.setSpan(ForegroundColorSpan(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        if (op == DiffOp.DELETE) {
-            builder.setSpan(StrikethroughSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
     // ---------- 按钮：按住用麦克风录音，松开停止 ----------
 
-    private fun onMicButtonTouch(index: Int, event: MotionEvent): Boolean {
+    private fun onMicButtonTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> onPress(index)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onRelease(index)
+            MotionEvent.ACTION_DOWN -> onPress()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onRelease()
         }
         return true
     }
 
-    private fun onPress(index: Int) {
-        if (heldIndex >= 0) return // 已经有按钮按着，这个按钮是锁定的
+    private fun onPress() {
+        if (held) return
         if (!hasMicPermission()) {
             requestMicPermission()
             return
@@ -790,38 +732,29 @@ class MainActivity : Activity() {
             toast("模型加载中…")
             return
         }
-        val hint = unavailableHint(index)
-        if (hint != null) {
-            toast(hint)
-            boxes[index].text = hint
-            return
-        }
-        val engines = captureEngines(index)
+        val engines = captureEngines()
         if (engines.isEmpty()) {
             toast("模型加载中…")
             return
         }
-        heldIndex = index
+        held = true
         captureStarted = false
-        clearText(index)
+        clearText()
         updateButtonAppearance()
         // 视频转写和麦克风录音不同时进行
         stopPlayback(drain = false)
-        startMicCapture(index, engines)
+        startMicCapture(engines)
     }
 
-    private fun onRelease(index: Int) {
-        if (heldIndex != index) return
-        heldIndex = -1
+    private fun onRelease() {
+        if (!held) return
+        held = false
         captureStarted = false
         stopMicCapture(discard = false)
         updateButtonAppearance()
     }
 
-    /** 这一栏录音时用哪些引擎：这一栏自己的那一组。 */
-    private fun captureEngines(index: Int): List<AsrEngine> = lanes[index].engines.filterNotNull()
-
-    private fun startMicCapture(index: Int, engines: List<AsrEngine>): Boolean {
+    private fun startMicCapture(engines: List<AsrEngine>): Boolean {
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -852,37 +785,35 @@ class MainActivity : Activity() {
         try {
             record.startRecording()
         } catch (t: Throwable) {
-            record.release()
             toast("麦克风启动失败")
             return false
         }
 
         val round = ++roundId
-        val lane = lanes[index]
-        lane.texts.reset()
-        lane.done = false
+        pathTexts.reset()
+        cloudActive = engines.size > paths.size
         val previous = micFanout
         val fanout = EngineFanout(
             engines,
-            { path, chunk, text -> if (round == roundId) lane.texts.recordChunk(path, chunk, text) },
-            { path, text -> onMicText(round, index, path, text) },
-            { mainHandler.post { if (round == roundId) lane.session.update(lastRaw[index], true) } },
+            { path, chunk, text -> if (round == roundId) pathTexts.recordChunk(path, chunk, text) },
+            { path, text -> onPathText(round, path, text) },
+            { if (round == roundId) subtitleService.finish(lastRaw) },
         )
         val started = MicSession(fanout, record)
         micSession = started
         micFanout = fanout
-        val previousVideos = lanes.map { it.videoThread }
+        val previousVideo = videoThread
         Thread {
             // 上一轮（比如视频转写）可能还在收尾，等它退出再动模型
             try {
                 previous?.joinAll(JOIN_MS)
-                for (thread in previousVideos) thread?.join()
+                previousVideo?.join()
             } catch (_: InterruptedException) {
             }
-            captureLoop(index, started)
+            captureLoop(started)
         }.apply {
             isDaemon = true
-            name = "mic-capture-" + index
+            name = "mic-capture"
         }.start()
 
         captureStarted = true
@@ -890,7 +821,7 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun captureLoop(index: Int, target: MicSession) {
+    private fun captureLoop(target: MicSession) {
         // 采集要实时：优先级高于综合线程
         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         val buffer = ShortArray(SAMPLE_RATE / 10) // 100 ms
@@ -916,17 +847,6 @@ class MainActivity : Activity() {
             } catch (_: IllegalStateException) {
             }
             target.record.release()
-        }
-    }
-
-    /** 录音时某一栏某一路的文本更新了：每一栏只有第一路要进会话。 */
-    private fun onMicText(round: Int, column: Int, path: Int, text: String) {
-        val lane = lanes[column]
-        if (round == roundId) lane.texts.recordText(path, text)
-        mainHandler.post {
-            if (round != roundId || path != 0) return@post
-            lastRaw[column] = text
-            lane.session.update(text, false)
         }
     }
 
@@ -966,39 +886,28 @@ class MainActivity : Activity() {
 
     // ---------- 模型加载 ----------
 
-    /**
-     * 三栏的识别引擎全部加载并常驻内存：两个离线模型各八路，加一个云端。
-     *
-     * 调试用：启动时带上 [EXTRA_ONLY_LANE] 可以只加载其中一栏，内存吃紧的设备上用。
-     */
+    /** 离线四路加云端语音识别全部加载并常驻内存。 */
     private fun loadModels() {
-        val only = intent?.getIntExtra(EXTRA_ONLY_LANE, -1) ?: -1
-        toast("正在加载识别模型…")
         Thread {
-            for (laneIndex in lanes.indices) {
-                if (only in lanes.indices && only != laneIndex) continue
-                val lane = lanes[laneIndex]
-                for (i in lane.paths.indices) {
-                    if (isFinishing || isDestroyed) return@Thread
-                    var created: AsrEngine? = null
-                    var failure: Throwable? = null
-                    try {
-                        created = AsrEngines.create(lane.paths[i], assets)
-                    } catch (t: Throwable) {
-                        failure = t
-                    }
-                    mainHandler.post { onLaneEngineLoaded(laneIndex, i, created, failure) }
-                }
-                if (!lane.spec.cloud) continue
-                var cloud: AsrEngine? = null
-                var cloudFailure: Throwable? = null
+            for (i in paths.indices) {
+                if (isFinishing || isDestroyed) return@Thread
+                var created: AsrEngine? = null
+                var failure: Throwable? = null
                 try {
-                    cloud = AsrEngines.create(lane.spec, assets, this)
+                    created = AsrEngines.create(paths[i], assets)
                 } catch (t: Throwable) {
-                    cloudFailure = t
+                    failure = t
                 }
-                mainHandler.post { onCloudEngineLoaded(cloud, cloudFailure) }
+                mainHandler.post { onEngineLoaded(i, created, failure) }
             }
+            var cloud: AsrEngine? = null
+            var cloudFailure: Throwable? = null
+            try {
+                cloud = AsrEngines.create(ModelCatalog.cloud, assets, this)
+            } catch (t: Throwable) {
+                cloudFailure = t
+            }
+            mainHandler.post { onCloudEngineLoaded(cloud, cloudFailure) }
             mainHandler.post { onAllModelsLoaded() }
         }.apply {
             isDaemon = true
@@ -1007,18 +916,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun onLaneEngineLoaded(laneIndex: Int, index: Int, created: AsrEngine?, failure: Throwable?) {
+    private fun onEngineLoaded(index: Int, created: AsrEngine?, failure: Throwable?) {
         if (isFinishing || isDestroyed) {
             created?.release()
             return
         }
         if (created == null) {
             // 某一路建不起来（内存不够、这种解码方式不支持）就少一路，其余照常
-            Log.w(TAG, "第 " + laneIndex + " 栏第 " + index + " 路加载失败：" + (failure?.message ?: "未知原因"))
+            Log.w(TAG, "第 " + index + " 路加载失败：" + (failure?.message ?: "未知原因"))
             return
         }
-        lanes[laneIndex].engines[index] = created
-        Log.i(TAG, "第 " + laneIndex + " 栏第 " + index + " 路就绪：" + lanes[laneIndex].paths[index].label)
+        offlineEngines[index] = created
+        Log.i(TAG, "第 " + index + " 路就绪：" + paths[index].label)
     }
 
     private fun onCloudEngineLoaded(created: AsrEngine?, failure: Throwable?) {
@@ -1029,32 +938,51 @@ class MainActivity : Activity() {
         if (created == null) {
             Log.w(TAG, "云端语音识别加载失败：" + (failure?.message ?: "未知原因"))
         } else {
-            lanes[2].engines[0] = created
+            cloudEngine = created
         }
     }
 
     private fun onAllModelsLoaded() {
         if (isFinishing || isDestroyed) return
         loadFinished = true
-        toast("语音模型就绪：" + lanes.joinToString(" / ") { it.ready().toString() + " 路" })
-        showUnavailableHint(2)
+        val ready = offlineEngines.count { it != null }
+        val cloud = if (cloudReady()) "，云端语音识别已联网" else "，云端未联网"
+        // 启动时不再弹提示：加载到哪一步只记日志
+        Log.i(TAG, "识别模型就绪：离线 " + ready + " 路" + cloud)
+        updateLabels()
         updateButtonAppearance()
     }
 
-    /** 术语表：按读音给综合提供候选词；读好之后综合线程才开始发请求。 */
+    /** 术语表：按读音给优化提供候选词；读好之后优化线程才开始发请求。 */
     private fun loadTerms() {
         Thread {
             val terms = TermBank.load(assets)
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
-                synthesizer.start(terms)
-                if (!synthesizer.configured()) {
-                    toast("未配置 MiniMax 密钥：第二栏只显示识别结果")
-                } else if (!synthesizer.online()) {
-                    toast("未联网，MiniMax M4 综合不可用：第二栏只显示识别结果")
-                } else {
-                    toast("MiniMax M4 综合就绪，词库 " + terms.size() + " 条")
+                val refine = RefineTask(
+                    subtitleService,
+                    m4Client,
+                    terms,
+                    pathTexts,
+                    onReport = { report -> onSynthReport(report) },
+                )
+                refineTask = refine
+                refine.start()
+                // 超长整理：攒够一整批才发，一次只发一个，和短句校对并行
+                val long = LongTask(
+                    subtitleService,
+                    m4Client,
+                    onReport = { report -> onSynthReport(report) },
+                )
+                longTask = long
+                long.start()
+                // 启动时不再弹提示：文本处理的状态只记日志
+                val state = when {
+                    !m4Client.configured() -> "未配置 MiniMax 密钥：只显示识别结果"
+                    !m4Client.online() -> "未联网：只显示识别结果，不做文本处理"
+                    else -> "文本处理就绪（" + m4Client.modelName() + "），词库 " + terms.size() + " 条"
                 }
+                Log.i(TAG, state)
             }
         }.apply {
             isDaemon = true
@@ -1062,6 +990,7 @@ class MainActivity : Activity() {
             start()
         }
     }
+
 
     // ---------- 设备状态条：每 0.1 秒采样一次 ----------
 
@@ -1113,10 +1042,12 @@ class MainActivity : Activity() {
         const val MIC_SILENCE_MS = 3000L
         const val DEFAULT_ASPECT = 16f / 9f
 
-        /** 调试用：启动时只加载哪一栏的模型（-1 表示都加载）。 */
-        const val EXTRA_ONLY_LANE = "only_lane"
+        /** 播放中多久看一眼网络。 */
+        const val NETWORK_CHECK_MS = 2000L
 
         /** 等上一轮的分发线程退出，最多等这么久。 */
         const val JOIN_MS = 3_000L
+
     }
 }
+

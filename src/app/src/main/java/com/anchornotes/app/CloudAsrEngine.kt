@@ -13,6 +13,7 @@ import java.net.URL
  * MiniMax 语音识别：把音频切成段上传到云端，识别结果按顺序拼起来。
  *
  * 接口不收音频流，也不收没有容器的裸 PCM，所以这里自己攒够 [SEGMENT_SECONDS] 秒、包成 WAV 再上传。
+ * 相邻两段重叠 [OVERLAP_SECONDS] 秒：切口处的字两边各识别一次，拼接时把重复的去掉，不会漏字。
  * 攒够一段就丢给工作线程去发，[accept] 不等网络：转写线程和录音线程都不会被网络往返卡住。
  * 连续失败 [MAX_FAILURES] 次就停止上传，免得每段都去撞一次超时。
  */
@@ -21,7 +22,6 @@ class CloudAsrEngine(
     private val endpoint: String = CloudConfig.asrEndpoint,
     private val apiKey: String = CloudConfig.apiKey,
     private val model: String = CloudConfig.asrModel,
-    /** 怎么开连接；测试用它顶替真实网络。 */
     private val openConnection: (String) -> HttpURLConnection = {
         URL(it).openConnection() as HttpURLConnection
     },
@@ -50,6 +50,10 @@ class CloudAsrEngine(
 
     private var worker: Thread? = null
 
+    /** 每识别完一段就回调一次：这一段新增的文字（去重之后）。界面拿它显示最新一行。 */
+    @Volatile
+    var onSegment: ((String) -> Unit)? = null
+
     /** 配了密钥和地址才会真的发请求。 */
     fun configured(): Boolean = apiKey.isNotEmpty() && endpoint.isNotEmpty()
 
@@ -75,7 +79,9 @@ class CloudAsrEngine(
                 offset += take
                 if (buffered == buffer.size) {
                     queue.addLast(buffer.copyOf())
-                    buffered = 0
+                    // 留最后一段重叠：下一段从它接着攒，切口处的字两边都能识别到
+                    System.arraycopy(buffer, buffer.size - OVERLAP_SAMPLES, buffer, 0, OVERLAP_SAMPLES)
+                    buffered = OVERLAP_SAMPLES
                 }
             }
             startWorkerLocked()
@@ -87,7 +93,7 @@ class CloudAsrEngine(
     /** 音频结束：把缓冲里剩下的也发出去，等在飞的请求都回来再返回完整文本。 */
     override fun finish(): String {
         synchronized(lock) {
-            if (failures < MAX_FAILURES && buffered > 0) {
+            if (failures < MAX_FAILURES && buffered > 0 && shouldSendTailLocked()) {
                 queue.addLast(buffer.copyOf(buffered))
                 buffered = 0
             }
@@ -100,6 +106,13 @@ class CloudAsrEngine(
             return text.toString()
         }
     }
+
+    /**
+     * 尾巴要不要发：只剩重叠那么长的尾巴时，它整段都是上一段已经识别过的内容，再发只会重复。
+     * 但一段都没发过的话（音频本来就短），再短也要发。
+     */
+    private fun shouldSendTailLocked(): Boolean =
+        buffered > OVERLAP_SAMPLES || (text.isEmpty() && queue.isEmpty() && inFlight == 0)
 
     override fun reset() {
         synchronized(lock) {
@@ -152,6 +165,7 @@ class CloudAsrEngine(
                 Log.w(TAG, "云端语音识别失败", t)
                 null
             }
+            var added = ""
             synchronized(lock) {
                 inFlight--
                 if (generation == this.generation) {
@@ -163,11 +177,15 @@ class CloudAsrEngine(
                         }
                     } else {
                         failures = 0
-                        text.append(recognized)
+                        val merged = join(text.toString(), recognized)
+                        added = merged.substring(text.length)
+                        text.setLength(0)
+                        text.append(merged)
                     }
                 }
                 lock.notifyAll()
             }
+            if (added.isNotEmpty()) onSegment?.invoke(added)
         }
     }
 
@@ -201,12 +219,82 @@ class CloudAsrEngine(
         }
     }
 
+    /**
+     * 把新一段接到已有文本后面，去掉重叠部分重复的字。
+     *
+     * 两段识别出来的标点、个别字常常不一样，所以只比字和数字，也不要求整段对上：
+     * 只要交界处有一段够长的公共文字，就把后一段到那里为止的部分去掉。
+     */
+    private fun join(prev: String, cur: String): String {
+        if (prev.isEmpty()) return cur
+        val a = letters(prev.takeLast(JOIN_LIMIT))
+        // 只看新一段的开头：重叠只可能出现在交界处，这样算出来的下标也正好是原串里的位置
+        val b = letters(cur.take(JOIN_LIMIT))
+        val block = longestCommonBlock(a.first, b.first)
+        val aStart = block.first
+        val bStart = block.second
+        val size = block.third
+        if (size < MIN_OVERLAP_CHARS) return prev + cur
+        if (aStart + size < a.first.size - EDGE_SLACK) return prev + cur
+        if (bStart > EDGE_SLACK) return prev + cur
+        val cut = b.second[bStart + size - 1] + 1
+        return prev + cur.substring(cut)
+    }
+
+    /** 只留字和数字：返回字符，以及它们在原串里的位置。 */
+    private fun letters(s: String): Pair<MutableList<Char>, MutableList<Int>> {
+        val chars = ArrayList<Char>()
+        val index = ArrayList<Int>()
+        for (i in s.indices) {
+            if (s[i].isLetterOrDigit()) {
+                chars.add(s[i])
+                index.add(i)
+            }
+        }
+        return chars to index
+    }
+
+    /** 最长公共块：它在 a 里的起点、在 b 里的起点、长度。 */
+    private fun longestCommonBlock(a: List<Char>, b: List<Char>): Triple<Int, Int, Int> {
+        if (a.isEmpty() || b.isEmpty()) return Triple(0, 0, 0)
+        val dp = Array(a.size + 1) { IntArray(b.size + 1) }
+        var best = 0
+        var bestA = 0
+        var bestB = 0
+        for (i in a.indices.reversed()) {
+            for (j in b.indices.reversed()) {
+                if (a[i] != b[j]) continue
+                val size = dp[i + 1][j + 1] + 1
+                dp[i][j] = size
+                if (size > best) {
+                    best = size
+                    bestA = i
+                    bestB = j
+                }
+            }
+        }
+        return Triple(bestA, bestB, best)
+    }
+
     private companion object {
         const val TAG = "AnchorNotes"
 
         /** 一段多长：太短请求太密、太长出字慢，10 秒是个折中。 */
         const val SEGMENT_SECONDS = 10
         const val SEGMENT_SAMPLES = SAMPLE_RATE * SEGMENT_SECONDS
+
+        /** 相邻两段重叠这么多：切口处的字两边各识别一次，拼接时去重。 */
+        const val OVERLAP_SECONDS = 2
+        const val OVERLAP_SAMPLES = SAMPLE_RATE * OVERLAP_SECONDS
+
+        /** 拼接时前后各看这么多字。 */
+        const val JOIN_LIMIT = 60
+
+        /** 交界处的公共文字至少这么长，才认为是同一段话重叠。 */
+        const val MIN_OVERLAP_CHARS = 3
+
+        /** 公共块离交界处最多允许多少个字。 */
+        const val EDGE_SLACK = 3
 
         const val MAX_FAILURES = 3
         const val TICK_MS = 200L

@@ -46,33 +46,27 @@ data class PathSpec(
 
 object ModelCatalog {
 
-    const val BILINGUAL_DIR = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
     const val CHINESE_DIR = "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23"
 
-    val bilingual = ModelSpec("Zipformer 中英 · 流式", BILINGUAL_DIR, "190 MB")
     val chinese = ModelSpec("Zipformer 中文 · 小模型", CHINESE_DIR, "30 MB")
     val cloud = ModelSpec("MiniMax 语音识别", "", "云端", cloud = true)
 
-    /** 打包进 APK 的两个离线模型。 */
-    val offline: List<ModelSpec> = listOf(bilingual, chinese)
+    /** 打包进 APK 的离线模型。 */
+    val offline: List<ModelSpec> = listOf(chinese)
 
     /**
-     * 一个模型的八种解码配置：同一个模型换解码方式，结果会有出入，
-     * 八次并行识别的目的就是让这些出入互相印证。
+     * 一个模型的四种解码配置：同一个模型换解码方式，结果会有出入，
+     * 多次并行识别的目的就是让这些出入互相印证。
      *
-     * 第一路是贪心解码，文本框里灰色的原文显示的就是它。
+     * 第一路是贪心解码，文本框里灰色的原文显示的就是它；离线时只跑这一路。
      * 在线转导只认 greedy_search 和 modified_beam_search：fast_beam_search 会让原生层直接 abort。
      * 能带来差异的维度有两个：束宽（越大越不容易漏）和惩罚空白（越大越不爱删字）。
      */
-    fun eightPaths(model: ModelSpec): List<PathSpec> = listOf(
+    fun fourPaths(model: ModelSpec): List<PathSpec> = listOf(
         PathSpec(0, model.label + " · 贪心", model.assetDir, "greedy_search", 4),
-        PathSpec(1, model.label + " · 束搜索 2", model.assetDir, "modified_beam_search", 2),
-        PathSpec(2, model.label + " · 束搜索 4", model.assetDir, "modified_beam_search", 4),
-        PathSpec(3, model.label + " · 束搜索 8", model.assetDir, "modified_beam_search", 8),
-        PathSpec(4, model.label + " · 束搜索 16", model.assetDir, "modified_beam_search", 16),
-        PathSpec(5, model.label + " · 束搜索 4 · 少删字 0.5", model.assetDir, "modified_beam_search", 4, 0.5f),
-        PathSpec(6, model.label + " · 束搜索 4 · 少删字 1.0", model.assetDir, "modified_beam_search", 4, 1.0f),
-        PathSpec(7, model.label + " · 束搜索 10 · 少删字 0.5", model.assetDir, "modified_beam_search", 10, 0.5f),
+        PathSpec(1, model.label + " · 束搜索 4", model.assetDir, "modified_beam_search", 4),
+        PathSpec(2, model.label + " · 束搜索 10", model.assetDir, "modified_beam_search", 10),
+        PathSpec(3, model.label + " · 束搜索 4 · 少删字", model.assetDir, "modified_beam_search", 4, 0.5f),
     )
 }
 
