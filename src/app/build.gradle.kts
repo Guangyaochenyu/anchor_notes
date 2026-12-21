@@ -22,6 +22,17 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // libonnxruntime.so 已经在 src/main/jniLibs 里（1.28.2，给语音识别用的），
+            // AAR 里那份同名文件不取，包内已有的那份优先
+            pickFirsts += "**/libonnxruntime.so"
+            // Java 桥接库取本地那份：版本需求字符串被改成 VERS_1.28.2，
+            // 才和包内的运行时对得上（.tools/patch_ort_jni.py 生成的）
+            pickFirsts += "**/libonnxruntime4j_jni.so"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.anchornotes.app"
         minSdk = 24
@@ -30,6 +41,12 @@ android {
         versionName = "0.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 只留这两个 ABI：包里本来就只有它们的原生库（sherpa-onnx 和 onnxruntime），
+        // 32 位设备装上也跑不起来，索性不让它装。省下五十多兆。
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
 
         // 云端优化的密钥、接口地址和模型名只写在 local.properties（已被 .gitignore 忽略），
         // 编译时读进 BuildConfig；文件不存在就留空，应用只做本地优化。
@@ -73,4 +90,8 @@ dependencies {
     // 仅用于 androidTest：验证三个模型能从 assets 加载并正确转写
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test:runner:1.5.2")
+
+    // 离线 OCR 的推理框架：只有 Java 层用官方 AAR，
+    // native 库继续用包里已有的 onnxruntime 1.28.2（AAR 里那份同名文件取包内这份）
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
 }

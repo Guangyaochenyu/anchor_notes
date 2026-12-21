@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.AssetFileDescriptor
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
@@ -17,6 +18,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.text.Html
+import android.text.Spanned
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.MotionEvent
@@ -34,6 +37,9 @@ import kotlin.math.roundToInt
 
 /** 打包进 APK 的视频。 */
 internal const val VIDEO_ASSET = "a.mp4"
+
+/** 课件画面上的文字最多带多少条进校对请求：太多会淹没提示词。 */
+internal const val SCENE_REF_LIMIT = 30
 
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
@@ -79,6 +85,25 @@ class MainActivity : Activity() {
     private lateinit var subtitleService: SubtitleService
     private var refineTask: RefineTask? = null
     private var longTask: LongTask? = null
+
+    /** 低置信度检查：单独一条线程，挑最不可信的片段送去复核。 */
+    private var confidenceTask: ConfidenceTask? = null
+
+    /** 截帧 OCR 的按钮。 */
+    private lateinit var ocrButton: View
+
+    /** 第三栏：截帧 OCR 认出来的文字。 */
+    private lateinit var ocrBox: TextView
+
+    /** OCR 引擎：模型在 assets 里，第一次用才加载。 */
+    private val ocrEngine by lazy { OcrEngine(assets) }
+
+    /** 抓当前画面的一帧。以后接摄像头也走这一层。 */
+    private val frameGrabber = FrameGrabber()
+
+    /** 正忙着识别：别让用户连点。 */
+    @Volatile
+    private var ocrBusy = false
 
     /** 最新一次渲染好的两份内容：主线程只贴最新的，中间的版本直接跳过。 */
     private val pendingRender by lazy { AtomicReference<Rendered?>(null) }
@@ -162,10 +187,15 @@ class MainActivity : Activity() {
         micBar = findViewById(R.id.mic_bar)
         micButton = findViewById(R.id.mic_button)
         micIcon = findViewById(R.id.mic_icon)
+        ocrButton = findViewById(R.id.ocr_button)
+        ocrBox = findViewById(R.id.ocr_result)
 
         // 只读文本框：内容可以滚动查看，但点它不会弹输入法
         box.movementMethod = ScrollingMovementMethod()
         synthBox.movementMethod = ScrollingMovementMethod()
+        ocrBox.movementMethod = ScrollingMovementMethod()
+        // 第三栏按画面里的位置排布，用等宽字体才对得齐
+        ocrBox.typeface = Typeface.MONOSPACE
         subtitleService = SubtitleService(subtitleColors()) { marked, plain -> onSubtitle(marked, plain) }
         subtitleService.start()
 
@@ -174,16 +204,27 @@ class MainActivity : Activity() {
         setupVideo()
         excludeMicBarFromGestures()
         micButton.setOnTouchListener { _, event -> onMicButtonTouch(event) }
+        // 截帧 OCR：抓当前这一帧，离线识别板书
+        ocrButton.setOnClickListener { onOcrClick() }
         // 点标题换文本处理用的模型
         modelNameView.setOnClickListener { switchModel() }
 
         updateLabels()
         updateButtonAppearance()
+        updateOcrAppearance()
         if (!hasMicPermission()) {
             requestMicPermission()
         }
         loadModels()
         loadTerms()
+        // OCR 模型在后台预热：第一次点按钮就不用等加载
+        Thread {
+            ocrEngine.ensureLoaded()
+        }.apply {
+            isDaemon = true
+            name = "ocr-loader"
+            start()
+        }
     }
 
     override fun onResume() {
@@ -211,6 +252,7 @@ class MainActivity : Activity() {
         stopMonitor()
         refineTask?.stop()
         longTask?.stop()
+        confidenceTask?.stop()
         subtitleService.stop()
         try {
             player.release()
@@ -298,6 +340,87 @@ class MainActivity : Activity() {
         }
         findViewById<TextView>(R.id.model_title).text = "按住录音"
         findViewById<TextView>(R.id.model_sub).text = if (online) "四次识别 + 云端 + 优化" else "离线：一次识别"
+    }
+
+    /**
+     * 截帧 OCR：抓当前画面这一帧，离线识别板书上的文字，结果放进第三栏。
+     *
+     * 第三栏只保留最新一次：再点一次就整栏换掉。
+     */
+    private fun onOcrClick() {
+        if (ocrBusy) {
+            toast("正在识别，稍等")
+            return
+        }
+        ocrBusy = true
+        updateOcrAppearance()
+        frameGrabber.grab(this, videoView) { frame ->
+            if (frame == null) {
+                runOnUiThread {
+                    ocrBusy = false
+                    updateOcrAppearance()
+                    ocrBox.text = ""
+                    toast("抓帧失败：画面还不可用")
+                }
+                return@grab
+            }
+            val worker = Thread {
+                val started = SystemClock.uptimeMillis()
+                val result = try {
+                    ocrEngine.recognize(frame)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "OCR 失败：" + t.message)
+                    null
+                }
+                frame.recycle()
+                val cost = SystemClock.uptimeMillis() - started
+                runOnUiThread {
+                    ocrBusy = false
+                    updateOcrAppearance()
+                    if (result == null) {
+                        ocrBox.text = ""
+                        toast("识别失败")
+                        return@runOnUiThread
+                    }
+                    // 文字摆回画面里的位置，板书用另一种颜色标出来
+                    val html = LayoutText.render(
+                        result.lines,
+                        result.frameWidth,
+                        result.frameHeight,
+                        result.strokes.size,
+                    )
+                    ocrBox.text = if (html.isEmpty()) "" else {
+                        Html.fromHtml(html, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    // 把这次认出来的字存下来：后面校对语音稿时当视觉证据用，
+                    // 板书的权重最高。
+                    val board = result.lines.filter { it.board }.map { it.text }
+                    val scene = result.lines.filter { !it.board }
+                        .map { it.text }
+                        .filter { it.length >= 2 }
+                        .take(SCENE_REF_LIMIT)
+                    subtitleService.setOcrRefs(
+                        OcrRefs(board, scene, SystemClock.uptimeMillis())
+                    )
+                    Log.i(
+                        TAG,
+                        "OCR 认出 " + result.lines.size + " 行，批注 " +
+                            result.strokes.size + " 处，耗时 " + cost + " ms"
+                    )
+                    if (result.lines.isEmpty()) toast("这一帧没认出文字")
+                }
+            }
+            worker.name = "ocr-task"
+            worker.start()
+        }
+    }
+
+    /** OCR 按钮的样子：忙着的时候换个颜色，副标题说清楚在干什么。 */
+    private fun updateOcrAppearance() {
+        val base = if (ocrBusy) getColor(R.color.ocr_button_busy) else getColor(R.color.ocr_button_enabled)
+        ocrButton.setBackgroundColor(base)
+        findViewById<ImageView>(R.id.ocr_icon).setColorFilter(lighten(base))
+        findViewById<TextView>(R.id.ocr_sub).text = if (ocrBusy) "识别中…" else "识别板书"
     }
 
     /**
@@ -957,6 +1080,7 @@ class MainActivity : Activity() {
     private fun loadTerms() {
         Thread {
             val terms = TermBank.load(assets)
+            val banned = BannedBank.load(assets)
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 val refine = RefineTask(
@@ -976,11 +1100,26 @@ class MainActivity : Activity() {
                 )
                 longTask = long
                 long.start()
+                // 违禁词表：命中就压低置信度送复核，显示的时候换成星号
+                subtitleService.setBannedBank(banned)
+                // 低置信度检查：和上面两个任务各走各的，不共用线程
+                val confidence = ConfidenceTask(
+                    subtitleService,
+                    pathTexts,
+                    terms,
+                    banned,
+                    m4Client,
+                    cloudPath,
+                    onReport = { note -> Log.i(TAG, note) },
+                )
+                confidenceTask = confidence
+                confidence.start()
                 // 启动时不再弹提示：文本处理的状态只记日志
                 val state = when {
                     !m4Client.configured() -> "未配置 MiniMax 密钥：只显示识别结果"
                     !m4Client.online() -> "未联网：只显示识别结果，不做文本处理"
-                    else -> "文本处理就绪（" + m4Client.modelName() + "），词库 " + terms.size() + " 条"
+                    else -> "文本处理就绪（" + m4Client.modelName() + "），词库 " + terms.size() +
+                        " 条，违禁词 " + banned.size() + " 条"
                 }
                 Log.i(TAG, state)
             }

@@ -78,6 +78,25 @@
             android:textColor="@color/transcript_text"
             android:textSize="14sp" />
 
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/section_divider" />
+
+        <!-- 第三栏：截帧 OCR 认出来的文字，只保留最新一次 -->
+        <TextView
+            android:id="@+id/ocr_result"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="@color/transcript_background"
+            android:gravity="top|start"
+            android:hint="@string/ocr_hint"
+            android:padding="10dp"
+            android:scrollbars="vertical"
+            android:textColor="@color/transcript_text"
+            android:textSize="14sp" />
+
     </LinearLayout>
 
     <!-- 6% 设备状态：cpu / gpu / mem / disk / net 五列实时曲线 -->
@@ -87,7 +106,7 @@
         android:layout_height="0dp"
         android:layout_weight="6" />
 
-    <!-- 6% 按钮区：一个录音按钮 -->
+    <!-- 6% 按钮区：左边按住录音，右边截帧做 OCR -->
     <LinearLayout
         android:id="@+id/mic_bar"
         android:layout_width="match_parent"
@@ -97,8 +116,9 @@
 
         <LinearLayout
             android:id="@+id/mic_button"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="match_parent"
+            android:layout_weight="1"
             android:background="@color/mic_button_disabled"
             android:clickable="true"
             android:focusable="true"
@@ -129,6 +149,50 @@
 
                 <TextView
                     android:id="@+id/model_sub"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:textColor="@color/model_label_text"
+                    android:textSize="10sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/ocr_button"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/ocr_button_enabled"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/ocr_icon"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:contentDescription="@string/ocr_icon_desc"
+                android:src="@drawable/ic_ocr" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/ocr_title"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:textColor="@color/model_label_text"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/ocr_sub"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"

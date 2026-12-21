@@ -135,11 +135,22 @@ class SubtitleService(
     private val onRender: (CharSequence, CharSequence) -> Unit,
 ) {
 
+    /**
+     * 字级置信度账本：多路判定、术语库、模型判定都往这里加证据，
+     * 渲染时按它给每个字算透明度。基准是第一路的全文，和这里的原文是同一份。
+     */
+    val confidence = ConfidenceLedger()
+
     private sealed class Msg {
         class Append(val text: String) : Msg()
         class Finish(val text: String) : Msg()
         class Patch(val patch: SubtitlePatch) : Msg()
         object Hold : Msg()
+        class Refresh : Msg()
+
+        /** 置信度线程带来了违禁词表：显示的时候把命中的词换成星号。 */
+        class Banned(val bank: BannedBank) : Msg()
+
         object Reset : Msg()
         object Stop : Msg()
     }
@@ -167,6 +178,21 @@ class SubtitleService(
     private var version = 0
     private var epoch = 0
     private var dirty = false
+
+    /** 违禁词表：命中的词显示成三个星号。 */
+    private var bannedBank: BannedBank? = null
+
+    /** 违禁词表本身：模型新加的字不在基准里，只能按字面找。 */
+    private var bannedWords: List<String> = emptyList()
+
+    /** 这一轮命中的违禁词区间（基准坐标）。 */
+    private val bannedRanges = ArrayList<IntRange>()
+
+    /** 每个字所属违禁词的末尾（0 表示不属于）。 */
+    private var bannedEnd = IntArray(0)
+
+    /** 这个字是不是某个违禁词的头。 */
+    private var bannedStart = BooleanArray(0)
 
     /** 启动服务线程。 */
     fun start() {
@@ -222,6 +248,34 @@ class SubtitleService(
         holds[task] = position
         // 让服务线程按新的进度重新看一眼窗口：任务做完的块该定稿了
         queue.offer(Msg.Hold)
+    }
+
+    /** 置信度之类的外部状态变了：重新渲染一次。 */
+    fun refresh() {
+        queue.offer(Msg.Refresh())
+    }
+
+    /**
+     * 置信度线程带来了违禁词表：显示的时候把命中的词换成星号。
+     * 命中是按当前基准实时算的：识别引擎改写了原文，命中也跟着变。
+     */
+    /**
+     * 画面上认出来的文字：老师写的板书和课件画面。
+     *
+     * 拿来修正语音稿：板书是视觉证据，比同一段音频的其它识别结果可靠。
+     * OCR 完一帧就更新一次，之后的校对自动带上。
+     */
+    @Volatile
+    var ocrRefs: OcrRefs = OcrRefs.EMPTY
+        private set
+
+    /** 记下最近一次 OCR 的结果。 */
+    fun setOcrRefs(refs: OcrRefs) {
+        ocrRefs = refs
+    }
+
+    fun setBannedBank(bank: BannedBank) {
+        queue.offer(Msg.Banned(bank))
     }
 
     /** 在当前线程里把排队的消息处理完（测试用：不用起线程）。 */
@@ -285,6 +339,18 @@ class SubtitleService(
             true
         }
 
+        is Msg.Refresh -> {
+            dirty = true
+            true
+        }
+
+        is Msg.Banned -> {
+            bannedBank = msg.bank
+            bannedWords = msg.bank.all()
+            dirty = true
+            true
+        }
+
         is Msg.Reset -> {
             fullRaw = ""
             committedRaw = ""
@@ -295,6 +361,7 @@ class SubtitleService(
             version++
             epoch++
             holds.clear()
+            confidence.reset()
             publish()
             dirty = true
             true
@@ -330,6 +397,8 @@ class SubtitleService(
         results.addAll(kept)
         tail = newTail
         fullRaw = text
+        // 基准变了：账本跟着走（只往后长就保留原来的分，被改写了就截断）
+        confidence.setBase(text)
         version++
         capWindow()
         publish()
@@ -527,23 +596,136 @@ class SubtitleService(
     }
 
     /** 当前要显示的内容：定稿的 + 带结果的区间 + 灰色的尾部。 */
-    internal fun spans(): List<DiffSpan> {
+    internal fun spans(): List<DiffSpan> = buildSpans().first
+
+    /**
+     * 当前要显示的内容，以及每个字的可信度。
+     * 两个数组一一对应：[confidence] 的第 i 个是 spans 里第 i 个字的可信度。
+     *
+     * 位置换算：定稿的原文就是基准的开头，尾部接在它后面；
+     * 模型新增的字不在基准里，它沿用插入处那个位置的可信度。
+     */
+    internal fun buildSpans(): Pair<List<DiffSpan>, FloatArray> {
+        // 违禁词按当前基准实时算：识别引擎改写了原文，命中的位置也跟着变
+        rebuildBannedMask()
         val out = ArrayList<DiffSpan>(committedSpans.size + results.size + 2)
-        out += committedSpans
+        val conf = ArrayList<Float>()
+        // 定稿的部分：按原文顺序走一遍就知道每个字在基准里的位置
+        var rawOffset = 0
+        for (span in committedSpans) {
+            val text = StringBuilder()
+            mask(span, rawOffset, text, conf)
+            out += DiffSpan(span.op, text.toString())
+            if (span.op != DiffOp.INSERT) rawOffset += span.text.length
+        }
         var pos = 0
         for (r in results) {
-            if (r.start > pos) out += DiffSpan(DiffOp.PENDING, tail.substring(pos, r.start))
-            out += TextDiff.diff(tail.substring(r.start, r.end), r.text)
+            if (r.start > pos) {
+                val span = DiffSpan(DiffOp.PENDING, tail.substring(pos, r.start))
+                val text = StringBuilder()
+                mask(span, committedRaw.length + pos, text, conf)
+                out += DiffSpan(span.op, text.toString())
+            }
+            val raw = tail.substring(r.start, r.end)
+            var offset = 0
+            for (span in TextDiff.diff(raw, r.text)) {
+                val text = StringBuilder()
+                mask(span, committedRaw.length + r.start + offset, text, conf)
+                out += DiffSpan(span.op, text.toString())
+                if (span.op != DiffOp.INSERT) offset += span.text.length
+            }
             pos = r.end
         }
-        if (pos < tail.length) out += DiffSpan(DiffOp.PENDING, tail.substring(pos))
-        return out
+        if (pos < tail.length) {
+            val span = DiffSpan(DiffOp.PENDING, tail.substring(pos))
+            val text = StringBuilder()
+            mask(span, committedRaw.length + pos, text, conf)
+            out += DiffSpan(span.op, text.toString())
+        }
+        return out to conf.toFloatArray()
+    }
+
+    /**
+     * 一段显示出来该是什么样：违禁词换成三个星号，其余照旧。
+     * 显示的文字写进 [text]，每个显示字的置信度写进 [conf]。
+     *
+     * [rawStart] 是这一段在基准（第一路全文）里的起点。
+     */
+    private fun mask(span: DiffSpan, rawStart: Int, text: StringBuilder, conf: MutableList<Float>) {
+        val source = span.text
+        if (bannedEnd.isEmpty() && bannedWords.isEmpty()) {
+            text.append(source)
+            for (value in confidence.posteriors(rawStart, source.length)) conf.add(value)
+            return
+        }
+        if (span.op == DiffOp.INSERT) {
+            // 模型新增的字不在基准里：只能按字面找违禁词
+            var i = 0
+            while (i < source.length) {
+                val word = bannedWords.firstOrNull { source.startsWith(it, i) }
+                if (word != null) {
+                    val value = confidence.posterior(rawStart)
+                    text.append(MASK)
+                    repeat(MASK.length) { conf.add(value) }
+                    i += word.length
+                    continue
+                }
+                text.append(source[i])
+                conf.add(confidence.posterior(rawStart))
+                i++
+            }
+            return
+        }
+        // 原文里的字：整个违禁词换成三个星号
+        var i = 0
+        while (i < source.length) {
+            val pos = rawStart + i
+            val end = if (pos < bannedEnd.size) bannedEnd[pos] else 0
+            if (end > pos) {
+                if (bannedStart[pos]) {
+                    var lowest = 1f
+                    for (k in pos until minOf(end, confidence.baseLength())) {
+                        lowest = minOf(lowest, confidence.posterior(k))
+                    }
+                    text.append(MASK)
+                    repeat(MASK.length) { conf.add(lowest) }
+                }
+                i++
+                continue
+            }
+            text.append(source[i])
+            conf.add(confidence.posterior(pos))
+            i++
+        }
+    }
+
+    /**
+     * 把违禁词区间摊到每个字上：这个字属于哪个词、是不是词的头。
+     * 区间按当前的基准全文重算，模型把原文改掉之后命中就跟着消失。
+     */
+    private fun rebuildBannedMask() {
+        val bank = bannedBank
+        val base = fullRaw
+        bannedRanges.clear()
+        if (bank != null && base.isNotEmpty()) {
+            bannedRanges.addAll(bank.hits(base))
+        }
+        val size = base.length
+        bannedEnd = IntArray(size)
+        bannedStart = BooleanArray(size)
+        for (range in bannedRanges) {
+            for (i in range) {
+                if (i < 0 || i >= size) continue
+                bannedEnd[i] = range.last + 1
+                if (i == range.first) bannedStart[i] = true
+            }
+        }
     }
 
     private fun render() {
-        val current = spans()
+        val (current, confidence) = buildSpans()
         val marked = try {
-            SubtitleRender.build(current, colors)
+            SubtitleRender.build(current, colors, confidence)
         } catch (t: Throwable) {
             Log.w(TAG, "渲染失败：" + t.message)
             return
@@ -578,5 +760,8 @@ class SubtitleService(
 
         /** 离结尾不到这么多字的部分绝不定稿：识别引擎还会改写最后几个字。 */
         const val SAFE_TAIL_CHARS = 40
+
+        /** 违禁词显示成的样子：三个星号。 */
+        const val MASK = "***"
     }
 }

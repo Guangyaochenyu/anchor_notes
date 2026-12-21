@@ -79,9 +79,14 @@ class M4Client(
      * 文本处理：把这块原文按读音改对、断句加标点，数学式写成行内 LaTeX。
      * [references] 是同一段音频其它几路的文本，[terms] 是按读音对上的候选词。
      */
-    fun refine(base: String, references: List<String>, terms: List<String>): SynthCall {
+    fun refine(
+        base: String,
+        references: List<String>,
+        terms: List<String>,
+        ocr: OcrRefs = OcrRefs.EMPTY,
+    ): SynthCall {
         val current = spec
-        val post = post(SynthProtocol.body(base, references, terms, current), current.endpoint)
+        val post = post(SynthProtocol.body(base, references, terms, current, ocr), current.endpoint)
         val body = post.body ?: return SynthCall(null, "", post.failure, post.retryable)
         val problem = SynthProtocol.problem(body)
         if (problem != null) {
@@ -92,6 +97,34 @@ class M4Client(
         if (SynthProtocol.finishReason(body) == "length") {
             val note = if (current.thinkingOff) "正文被截断" else "思考用光了预算，正文被截断"
             return SynthCall(null, content, note, false)
+        }
+        if (content.isBlank()) return SynthCall(null, "", "没有正文", false)
+        val text = SynthProtocol.text(content)
+            ?: return SynthCall(null, content, "模型没按格式输出", false)
+        return SynthCall(text, content, "", false)
+    }
+
+    /**
+     * 低置信度复核：用最强的模型、默认思考强度，判断这一段哪些字没把握，并给出修正。
+     * 不影响正在用的模型：复核有自己的规格（[SynthModels.strongest]）。
+     */
+    fun verify(
+        base: String,
+        references: List<String>,
+        terms: List<String>,
+        ocr: OcrRefs = OcrRefs.EMPTY,
+    ): SynthCall {
+        val model = SynthModels.strongest(endpoint)
+        val post = post(SynthProtocol.verifyBody(base, references, terms, model, ocr), model.endpoint)
+        val body = post.body ?: return SynthCall(null, "", post.failure, post.retryable)
+        val problem = SynthProtocol.problem(body)
+        if (problem != null) {
+            if (problem.startsWith("1002")) coolDown()
+            return SynthCall(null, "", "接口报错：" + problem, true)
+        }
+        val content = SynthProtocol.content(body).orEmpty()
+        if (SynthProtocol.finishReason(body) == "length") {
+            return SynthCall(null, content, "思考用光了预算，正文被截断", false)
         }
         if (content.isBlank()) return SynthCall(null, "", "没有正文", false)
         val text = SynthProtocol.text(content)

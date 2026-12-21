@@ -325,7 +325,7 @@ class RefineTask(
         val beforeOverlap = snap.tail.substring(from, minOf(snap.tail.length, from + overlap))
         val afterOverlap = snap.tail.substring(maxOf(0, to - overlap), to)
         val started = SystemClock.uptimeMillis()
-        val call = client.refine(base, references, chosen)
+        val call = client.refine(base, references, chosen, service.ocrRefs)
         val took = SystemClock.uptimeMillis() - started
         if (call.text == null) {
             report(call.raw, took, call.failure)

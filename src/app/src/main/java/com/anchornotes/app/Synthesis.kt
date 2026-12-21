@@ -26,6 +26,10 @@ internal object SynthProtocol {
             "四、读出来的数学式写成行内 LaTeX，用 \$...\$ 包住（如 \$f(x)\$、\$x^2\$、\$f'(x)\$、\$\\frac{a}{b}\$、\$\\xi\$）；" +
             "单个字母不包，拿不准是不是公式的按原样保留。\n" +
             "五、其余内容逐字保留：不换同义词、不改人称和语气、不分段、不列清单、不加解释。\n" +
+            "六、还要看画面：【板书】是老师当场写在画面上的板书，【画面】是课件画面上的印刷文字。\n" +
+            "证据从强到弱是：板书 > 画面 > 参考 > 路径1自己的读音。\n" +
+            "语音稿里和【板书】读音相同或相近的词，一律按板书上的写法；和板书对不上、但和【画面】对得上的，按画面的写法；\n" +
+            "板书是手写的，机器也可能认错字，所以只在读音对得上时才采用板书的写法，对不上就按读音最接近的写法改。\n" +
             "边界：这段文字可能从句子中间开始、也在句子中间结束。输出只能包含这一段：" +
             "不要补全句子，不要把参考里这一段之外的字写进来，也不要只输出一部分。\n" +
             "拿不准的词按读音最接近的写法改，改不了就按原样保留。\n" +
@@ -46,7 +50,25 @@ internal object SynthProtocol {
 
     private const val SYSTEM = RULES + EXAMPLES
 
+    /**
+     * 复核用的提示词：比校对更强调逐字判断，因为送来的都是没把握的字。
+     */
+    private const val VERIFY_SYSTEM =
+        "你是语音转写的复核员。输入是同一段音频的几路识别结果：【路径1】是第一路，界面显示的就是它；" +
+            "【参考】是同一段音频用别的解码方式或云端语音识别得到的文本；【术语表】是可以用的专业词。\n" +
+            "这一段里有些字识别得没有把握，你要逐字判断，并给出修正后的整段文字：\n" +
+            "一、逐字看【路径1】：读音对得上、几条参考里多数一致的字保留；同音错字、口语里的省略、明显是噪声的字，改成对的写法。\n" +
+            "二、【路径1】漏掉、参考里同一位置有的字要补进来。\n" +
+            "三、【术语表】里的词按表里的写法写。\n" +
+            "四、还要看画面：【板书】是老师当场写的板书，【画面】是课件上的印刷文字。\n" +
+            "证据从强到弱是：板书 > 画面 > 参考 > 路径1自己的读音；语音稿里和板书读音对得上的，按板书写法。\n" +
+            "五、其余内容逐字保留：不换同义词、不改人称和语气、不分段、不列清单、不加解释。\n" +
+            "边界：这段文字可能从句子中间开始、也在句子中间结束。只输出这一段：不要补全句子，不要写解释。\n" +
+            "直接输出修正后的文字，不要输出任何别的内容。"
+
     fun system(): String = SYSTEM
+
+    fun verifySystem(): String = VERIFY_SYSTEM
 
     /**
      * 正文之外给思考留多少 token。
@@ -57,12 +79,40 @@ internal object SynthProtocol {
     /** 关掉思考之后不用留思考的余量，留一点给标点和 LaTeX。 */
     const val PLAIN_BUDGET = 1024
 
+    /** 复核用的思考预算：让模型多想一会儿再下判断。 */
+    const val VERIFY_THINK_BUDGET = 4096
+
     /** 一次请求最多生成多少 token：正文之外留出思考的余量。 */
     fun maxTokens(base: String, thinking: Boolean): Int =
         base.length * 4 + if (thinking) THINK_BUDGET else PLAIN_BUDGET
 
-    fun body(base: String, references: List<String>, terms: List<String>, spec: SynthModel): String {
+    /** 复核请求的预算：思考给得多，正文也留得多。 */
+    fun verifyTokens(base: String): Int = base.length * 6 + VERIFY_THINK_BUDGET
+
+    /**
+     * 画面上认出来的文字：板书和课件正文，放在请求的最前面。
+     *
+     * 模型先看到证据，再看原文，才知道该信谁。
+     */
+    private fun appendOcr(user: StringBuilder, ocr: OcrRefs) {
+        if (ocr.empty) return
+        if (ocr.board.isNotEmpty()) {
+            user.append("【板书】\n").append(ocr.board.joinToString("、")).append('\n')
+        }
+        if (ocr.scene.isNotEmpty()) {
+            user.append("【画面】\n").append(ocr.scene.joinToString("、")).append('\n')
+        }
+    }
+
+    fun body(
+        base: String,
+        references: List<String>,
+        terms: List<String>,
+        spec: SynthModel,
+        ocr: OcrRefs = OcrRefs.EMPTY,
+    ): String {
         val user = StringBuilder()
+        appendOcr(user, ocr)
         if (terms.isNotEmpty()) {
             user.append("【术语表】\n").append(terms.joinToString("、")).append('\n')
         }
@@ -81,10 +131,61 @@ internal object SynthProtocol {
             .put("stream", false)
         if (spec.chat) {
             root.put("max_tokens", maxTokens(base, !spec.thinkingOff))
-            if (spec.thinkingOff) root.put("thinking", JSONObject().put("type", "disabled"))
+            if (spec.thinkingOff) {
+                root.put("thinking", JSONObject().put("type", "disabled"))
+            } else if (spec.reasoningEffort.isNotEmpty()) {
+                // M3.1-Flash 这类关不掉思考的模型，只能调等级
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
         } else {
             root.put("max_completion_tokens", maxTokens(base, true))
-            root.put("reasoning_effort", "low")
+            root.put("reasoning_effort", spec.reasoningEffort)
+        }
+        return root.toString()
+    }
+
+    /**
+     * 复核请求：低置信度的那一段送进来，让模型逐字判断并修正。
+     * 思考等级用规格里的（复核走 default，让它多想），正文预算给得比平常宽。
+     */
+    fun verifyBody(
+        base: String,
+        references: List<String>,
+        terms: List<String>,
+        spec: SynthModel,
+        ocr: OcrRefs = OcrRefs.EMPTY,
+    ): String {
+        val user = StringBuilder()
+        appendOcr(user, ocr)
+        if (terms.isNotEmpty()) {
+            user.append("【术语表】\n").append(terms.joinToString("、")).append('\n')
+        }
+        user.append("【路径1】\n").append(base).append('\n')
+        for (reference in references) {
+            val text = reference.trim()
+            if (text.isEmpty()) continue
+            user.append("【参考】\n").append(text).append('\n')
+        }
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", VERIFY_SYSTEM))
+            .put(JSONObject().put("role", "user").put("content", user.toString()))
+        val root = JSONObject()
+            .put("model", spec.name)
+            .put("messages", messages)
+            .put("stream", false)
+        if (spec.chat) {
+            root.put("max_tokens", verifyTokens(base))
+            if (spec.thinkingOff) {
+                root.put("thinking", JSONObject().put("type", "disabled"))
+            } else if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        } else {
+            root.put("max_completion_tokens", verifyTokens(base))
+            // 不传思考等级就是用模型自己的默认强度（接口不认 default 这个值）
+            if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
         }
         return root.toString()
     }

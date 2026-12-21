@@ -1,0 +1,26 @@
+# 构建与发布产物：体积大，不入库
+/dist/
+/.removed-llm/
+
+# 编译好的原生库、模型权重、视频：体积大且能重新生成，不入库
+# （要还原它们：原生库见 .tools/patch_ort_jni.py，模型用 hf-mirror 下载）
+/src/app/src/main/jniLibs/
+/src/app/src/main/assets/ocr/*.onnx
+/src/app/src/main/assets/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/*.onnx
+/src/app/src/main/assets/silero_vad.onnx
+/src/app/src/main/assets/*.mp4
+
+# 本地开发工具目录：只有少数几个脚本长期有用，其余都是本地产物
+# 和一次性调试脚本。目录名带点，所以规则要写 /.tools/
+/.tools/*
+!/.tools/build.sh
+!/.tools/publish.py
+!/.tools/mkpatch.py
+!/.tools/apply_patch.py
+!/.tools/patch_ort_jni.py
+!/.tools/remote_drive.py
+!/.tools/remote_drive3.py
+!/.tools/askpass.sh
+
+# 临时视频：与 src/app/src/main/assets/a.mp4 是同一个文件
+/b.mp4

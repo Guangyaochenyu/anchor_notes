@@ -28,7 +28,8 @@ class SynthProtocolTest {
         assertEquals(SynthModels.CHAT, m3.endpoint)
         assertFalse("M4 走 chatcompletion_v2，不关思考", m4.thinkingOff || m4.chat)
         assertEquals(SynthModels.V2, m4.endpoint)
-        assertEquals("MiniMax-M4", SynthModels.next("MiniMax-M3"))
+        assertEquals("MiniMax-M3.1-Flash", SynthModels.next("MiniMax-M3"))
+        assertEquals("MiniMax-M4", SynthModels.next("MiniMax-M3.1-Flash"))
         assertEquals("MiniMax-M2.5", SynthModels.next("MiniMax-M4"))
         assertEquals("MiniMax-M3", SynthModels.next("MiniMax-M2.5"))
         val proxy = SynthModels.of("MiniMax-M3", "https://proxy.test/v1/chat/completions")
@@ -321,5 +322,57 @@ class SynthProtocolTest {
             "",
             SynthText.dropRepeatedHead("简称罗尔定理。", "这名止", "第一个利用罗尔中值定理，简称罗尔定理。"),
         )
+    }
+
+    @Test
+    fun m31FlashBodyShape() {
+        val spec = SynthModels.of("MiniMax-M3.1-Flash")
+        assertTrue("M3.1-Flash 走 chat 接口", spec.chat)
+        assertFalse("M3.1-Flash 关不掉思考", spec.thinkingOff)
+        val body = JSONObject(SynthProtocol.body(base, emptyList(), emptyList(), spec))
+        assertEquals("MiniMax-M3.1-Flash", body.getString("model"))
+        assertFalse("不用 thinking 去关思考，接口会拒", body.has("thinking"))
+        assertEquals("low", body.getString("reasoning_effort"))
+        assertTrue("用 max_tokens", body.has("max_tokens"))
+    }
+
+    @Test
+    fun 复核换成M31Flash() {
+        val spec = SynthModels.strongest()
+        assertEquals("MiniMax-M3.1-Flash", spec.name)
+        assertFalse("复核不该再有关思考的写法", spec.thinkingOff)
+        assertEquals("low", spec.reasoningEffort)
+    }
+
+    @Test
+    fun 板书和画面进请求体() {
+        val spec = SynthModels.of("MiniMax-M3")
+        val ocr = OcrRefs(listOf("斗争性和同一性"), listOf("唯物辩证法", "三大规律"))
+        val body = JSONObject(
+            SynthProtocol.body(base, emptyList(), emptyList(), spec, ocr),
+        )
+        val user = body.getJSONArray("messages").getJSONObject(1).getString("content")
+        assertTrue(user.contains("【板书】"))
+        assertTrue(user.contains("斗争性和同一性"))
+        assertTrue(user.contains("【画面】"))
+        assertTrue(user.contains("唯物辩证法、三大规律"))
+        // 证据先给，原文后给
+        assertTrue(user.indexOf("【板书】") < user.indexOf("【路径1】"))
+        assertTrue(user.indexOf("【画面】") < user.indexOf("【路径1】"))
+    }
+
+    @Test
+    fun 没有板书时不加画面段() {
+        val spec = SynthModels.of("MiniMax-M3")
+        val body = JSONObject(SynthProtocol.body(base, emptyList(), emptyList(), spec))
+        val user = body.getJSONArray("messages").getJSONObject(1).getString("content")
+        assertFalse(user.contains("【板书】"))
+        assertFalse(user.contains("【画面】"))
+    }
+
+    @Test
+    fun 提示词写明证据强弱() {
+        assertTrue(SynthProtocol.system().contains("板书 > 画面 > 参考"))
+        assertTrue(SynthProtocol.verifySystem().contains("板书 > 画面 > 参考"))
     }
 }
