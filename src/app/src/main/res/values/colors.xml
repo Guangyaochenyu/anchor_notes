@@ -18,4 +18,10 @@
     <color name="diff_pending">#757575</color>
     <color name="diff_insert">#1B8E3C</color>
     <color name="diff_delete">#D32F2F</color>
+
+    <!-- 页签按钮：当前页是灰的，其余是低饱和的品红 -->
+    <color name="tab_active">#FFBDBDBD</color>
+    <color name="tab_active_text">#FF1F1F1F</color>
+    <color name="tab_inactive">#FFE0C3D1</color>
+    <color name="tab_inactive_text">#FF8C5570</color>
 </resources>

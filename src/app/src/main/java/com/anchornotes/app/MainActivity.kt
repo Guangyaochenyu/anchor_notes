@@ -2,11 +2,17 @@ package com.anchornotes.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.AssetFileDescriptor
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
@@ -19,6 +25,8 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.text.Html
+import android.text.Spannable
+import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
@@ -26,6 +34,12 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import org.json.JSONObject
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -41,6 +55,9 @@ internal const val VIDEO_ASSET = "a.mp4"
 /** 课件画面上的文字最多带多少条进校对请求：太多会淹没提示词。 */
 internal const val SCENE_REF_LIMIT = 30
 
+/** 自动识别画面的间隔：隔这么久抓一帧做 OCR。 */
+internal const val AUTO_OCR_INTERVAL_MS = 15_000L
+
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 
@@ -53,6 +70,29 @@ class MainActivity : Activity() {
     private lateinit var box: TextView
     private lateinit var modelNameView: TextView
     private lateinit var synthBox: TextView
+
+    /** 课堂笔记那页：Markdown 排版后的网页，表格是真表格。 */
+    private lateinit var noteWeb: WebView
+
+    /** 笔记区的标题行：显示笔记的更新状态。 */
+    private lateinit var noteHeader: TextView
+
+    /** 课堂笔记：随着课堂进行增量更新。 */
+    private lateinit var noteTask: NoteTask
+
+    /** 小型图片服务器：截下来的图存在这里，笔记里写个地址就能显示。 */
+    private lateinit var imageServer: ImageServer
+
+    /** 手动截取画面的按钮。 */
+    private lateinit var captureButton: TextView
+
+    /** 正在截取，别连着点。 */
+    @Volatile
+    private var captureBusy = false
+
+    /** 最新的逐字稿（校对后的全文）：笔记从这儿取料。 */
+    @Volatile
+    private var latestPlain: CharSequence = ""
     private lateinit var micBar: View
     private lateinit var micButton: View
     private lateinit var micIcon: ImageView
@@ -92,8 +132,37 @@ class MainActivity : Activity() {
     /** 截帧 OCR 的按钮。 */
     private lateinit var ocrButton: View
 
-    /** 第三栏：截帧 OCR 认出来的文字。 */
-    private lateinit var ocrBox: TextView
+    /** 画面文字那页：认出来的文字按画面里的位置摆。 */
+    private lateinit var ocrWeb: WebView
+
+    /** 笔记页还没加载好时，先把要显示的内容存这儿。 */
+    private var pendingNoteHtml: String? = null
+
+    /** OCR 页还没加载好时，先把要显示的内容存这儿。 */
+    private var pendingOcrHtml: String? = null
+
+    /** 笔记页网页加载好了没有。 */
+    private var noteWebReady = false
+
+    /** OCR 页网页加载好了没有。 */
+    private var ocrWebReady = false
+
+    /** 这一帧截下来的板书图，按画面里的位置摆。 */
+    private var ocrShots: List<OcrHtml.Shot> = emptyList()
+
+    /** 四个页面：原稿、笔记、译文、画面文字。 */
+    private lateinit var pages: List<View>
+
+    /** 四个页签按钮：当前页是灰的，其余是低饱和品红。 */
+    private lateinit var tabs: List<TextView>
+
+    /** 自动识别画面：每隔一会儿抓一帧做 OCR。 */
+    private val autoOcrTask = object : Runnable {
+        override fun run() {
+            mainHandler.postDelayed(this, AUTO_OCR_INTERVAL_MS)
+            runOcr(auto = true)
+        }
+    }
 
     /** OCR 引擎：模型在 assets 里，第一次用才加载。 */
     private val ocrEngine by lazy { OcrEngine(assets) }
@@ -184,19 +253,70 @@ class MainActivity : Activity() {
         box = findViewById(R.id.transcript)
         modelNameView = findViewById(R.id.model_name)
         synthBox = findViewById(R.id.synth_result)
+        noteWeb = findViewById(R.id.note_web)
+        noteHeader = findViewById(R.id.note_header)
         micBar = findViewById(R.id.mic_bar)
         micButton = findViewById(R.id.mic_button)
         micIcon = findViewById(R.id.mic_icon)
         ocrButton = findViewById(R.id.ocr_button)
-        ocrBox = findViewById(R.id.ocr_result)
+        captureButton = findViewById(R.id.capture_button)
+        ocrWeb = findViewById(R.id.ocr_web)
+        pages = listOf(
+            findViewById(R.id.page_transcript),
+            findViewById(R.id.page_note),
+            findViewById(R.id.page_synth),
+            findViewById(R.id.page_ocr),
+        )
+        tabs = listOf(
+            findViewById(R.id.tab_transcript),
+            findViewById(R.id.tab_note),
+            findViewById(R.id.tab_synth),
+            findViewById(R.id.tab_ocr),
+        )
+        for ((index, tab) in tabs.withIndex()) {
+            tab.setOnClickListener { showPage(index) }
+        }
+        showPage(0)
 
         // 只读文本框：内容可以滚动查看，但点它不会弹输入法
         box.movementMethod = ScrollingMovementMethod()
         synthBox.movementMethod = ScrollingMovementMethod()
-        ocrBox.movementMethod = ScrollingMovementMethod()
-        // 第三栏按画面里的位置排布，用等宽字体才对得齐
-        ocrBox.typeface = Typeface.MONOSPACE
+        // 图片服务器：截下来的板书存在这里，笔记里写个地址就能显示
+        val imageDir = ImageServer.defaultDir(this)
+        imageServer = ImageServer(imageDir)
+        imageServer.start()
+        // 取图先看本机文件，不用绕网络
+        ImageLoader.useDir(imageDir)
+        imageServer.copyAsset(this, "sample/baidu_logo.png", "baidu_logo.png")
+        // 笔记页和 OCR 页都用网页显示：表格是真表格，位置能还原
+        setupWeb(noteWeb) {
+            noteWebReady = true
+            flushNote()
+        }
+        setupWeb(ocrWeb) {
+            ocrWebReady = true
+            flushOcr()
+        }
+        noteWeb.loadDataWithBaseURL(baseUrl(), WebPage.note(""), "text/html", "utf-8", null)
+        ocrWeb.loadDataWithBaseURL(baseUrl(), WebPage.ocr(""), "text/html", "utf-8", null)
         subtitleService = SubtitleService(subtitleColors()) { marked, plain -> onSubtitle(marked, plain) }
+        // 课堂笔记：讲着讲着自己长出来
+        noteTask = NoteTask(
+            client = m4Client,
+            transcript = { latestPlain.toString() },
+            ocr = { subtitleService.ocrRefs },
+            onNote = { markdown -> mainHandler.post { renderNote(markdown) } },
+            onStatus = { status -> mainHandler.post { setNoteStatus(status) } },
+        )
+        // 一开 app 先摆一份全格式示例，用来检验各种排版
+        val sample = loadSampleNote()
+        if (sample.isNotBlank()) noteTask.setInitial(sample)
+        // 点标题随时能再看一遍示例
+        noteHeader.setOnClickListener { showSampleNote() }
+        setNoteStatus("")
+        noteTask.start()
+        // 画面每隔一会儿自动识别一次，不用手动点
+        mainHandler.postDelayed(autoOcrTask, AUTO_OCR_INTERVAL_MS)
         subtitleService.start()
 
         rootLayout.videoView = videoView
@@ -206,6 +326,8 @@ class MainActivity : Activity() {
         micButton.setOnTouchListener { _, event -> onMicButtonTouch(event) }
         // 截帧 OCR：抓当前这一帧，离线识别板书
         ocrButton.setOnClickListener { onOcrClick() }
+        // 手动截取一块画面放进笔记
+        captureButton.setOnClickListener { onCaptureClick() }
         // 点标题换文本处理用的模型
         modelNameView.setOnClickListener { switchModel() }
 
@@ -253,6 +375,8 @@ class MainActivity : Activity() {
         refineTask?.stop()
         longTask?.stop()
         confidenceTask?.stop()
+        noteTask.stop()
+        mainHandler.removeCallbacks(autoOcrTask)
         subtitleService.stop()
         try {
             player.release()
@@ -348,19 +472,48 @@ class MainActivity : Activity() {
      * 第三栏只保留最新一次：再点一次就整栏换掉。
      */
     private fun onOcrClick() {
+        runOcr(auto = false)
+    }
+
+    /**
+     * 切换文字区显示哪一页。
+     *
+     * 当前页的页签是灰的，其余是低饱和的品红。
+     */
+    private fun showPage(index: Int) {
+        for (i in pages.indices) {
+            val current = i == index
+            pages[i].visibility = if (current) View.VISIBLE else View.GONE
+            tabs[i].setBackgroundColor(
+                getColor(if (current) R.color.tab_active else R.color.tab_inactive)
+            )
+            tabs[i].setTextColor(
+                getColor(if (current) R.color.tab_active_text else R.color.tab_inactive_text)
+            )
+        }
+    }
+
+    /**
+     * 抓当前画面这一帧做离线 OCR，结果放进「画面文字」那页。
+     *
+     * [auto] 是自动触发的：自动的时候不改按钮的样子，只占住识别，免得和手动撞车。
+     */
+    private fun runOcr(auto: Boolean) {
         if (ocrBusy) {
-            toast("正在识别，稍等")
+            if (!auto) toast("正在识别，稍等")
             return
         }
         ocrBusy = true
-        updateOcrAppearance()
+        if (!auto) updateOcrAppearance()
         frameGrabber.grab(this, videoView) { frame ->
             if (frame == null) {
                 runOnUiThread {
                     ocrBusy = false
-                    updateOcrAppearance()
-                    ocrBox.text = ""
-                    toast("抓帧失败：画面还不可用")
+                    if (!auto) {
+                        updateOcrAppearance()
+                        clearOcrWeb()
+                        toast("抓帧失败：画面还不可用")
+                    }
                 }
                 return@grab
             }
@@ -372,26 +525,47 @@ class MainActivity : Activity() {
                     Log.w(TAG, "OCR 失败：" + t.message)
                     null
                 }
+                // 值得留的板书和圈画，裁成图存进图片服务器：
+                // 这些地方信息密度最高，比一整屏课件有用。
+                val crops = if (result == null) {
+                    emptyList()
+                } else {
+                    FrameCrops.fromBoardLines(frame, result.lines)
+                }
+                val imageUrls = ArrayList<String>()
+                val imageNotes = ArrayList<String>()
+                val shots = ArrayList<OcrHtml.Shot>()
+                for (crop in crops) {
+                    val shotWidth = crop.bitmap.width
+                    val shotHeight = crop.bitmap.height
+                    val url = imageServer.save(crop.bitmap, "board")
+                    crop.bitmap.recycle()
+                    if (url.isNotEmpty()) {
+                        imageUrls.add(url)
+                        imageNotes.add(crop.text)
+                        shots.add(OcrHtml.Shot(url, crop.left, crop.top, shotWidth, shotHeight))
+                    }
+                }
                 frame.recycle()
                 val cost = SystemClock.uptimeMillis() - started
                 runOnUiThread {
                     ocrBusy = false
-                    updateOcrAppearance()
+                    if (!auto) updateOcrAppearance()
                     if (result == null) {
-                        ocrBox.text = ""
-                        toast("识别失败")
+                        if (!auto) {
+                            clearOcrWeb()
+                            toast("识别失败")
+                        }
                         return@runOnUiThread
                     }
-                    // 文字摆回画面里的位置，板书用另一种颜色标出来
-                    val html = LayoutText.render(
+                    ocrShots = shots
+                    // 文字按画面里的位置摆，板书用另一种颜色标出来
+                    updateOcrWeb(
                         result.lines,
                         result.frameWidth,
                         result.frameHeight,
                         result.strokes.size,
                     )
-                    ocrBox.text = if (html.isEmpty()) "" else {
-                        Html.fromHtml(html, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
                     // 把这次认出来的字存下来：后面校对语音稿时当视觉证据用，
                     // 板书的权重最高。
                     val board = result.lines.filter { it.board }.map { it.text }
@@ -400,14 +574,14 @@ class MainActivity : Activity() {
                         .filter { it.length >= 2 }
                         .take(SCENE_REF_LIMIT)
                     subtitleService.setOcrRefs(
-                        OcrRefs(board, scene, SystemClock.uptimeMillis())
+                        OcrRefs(board, scene, SystemClock.uptimeMillis(), imageUrls, imageNotes)
                     )
                     Log.i(
                         TAG,
                         "OCR 认出 " + result.lines.size + " 行，批注 " +
                             result.strokes.size + " 处，耗时 " + cost + " ms"
                     )
-                    if (result.lines.isEmpty()) toast("这一帧没认出文字")
+                    if (result.lines.isEmpty() && !auto) toast("这一帧没认出文字")
                 }
             }
             worker.name = "ocr-task"
@@ -809,8 +983,361 @@ class MainActivity : Activity() {
                 val latest = pendingRender.getAndSet(null) ?: return@post
                 applyText(box, latest.marked)
                 applyText(synthBox, latest.plain)
+                // 笔记从逐字稿里取料：留一份最新的给它
+                latestPlain = latest.plain
             }
         }
+    }
+
+    /**
+     * 把 Markdown 笔记贴上去：先按 Markdown 排版，再把 $...$ 里的公式渲染出来。
+     */
+    private fun renderNote(markdown: String) {
+        pendingNoteHtml = HtmlRender.html(markdown)
+        flushNote()
+    }
+
+    /**
+     * 笔记页的标题行：显示更新状态，顺带提醒这里点一下能看排版示例。
+     */
+    private fun setNoteStatus(status: String) {
+        val hint = getString(R.string.note_header_hint)
+        noteHeader.text = if (status.isBlank()) hint else status + " · " + hint
+    }
+
+    /**
+     * 笔记页：把内容塞进网页。
+     *
+     * 用脚本换内容而不是整页重载，滚动条才不会被拽来拽去。
+     */
+    private fun flushNote() {
+        val html = pendingNoteHtml ?: return
+        if (!noteWebReady) return
+        pendingNoteHtml = null
+        noteWeb.evaluateJavascript("setContent(" + JSONObject.quote(html) + ")", null)
+        reportImages(noteWeb, 1500)
+    }
+
+    /** OCR 页：把内容塞进网页。 */
+    private fun updateOcrWeb(
+        lines: List<OcrEngine.Line>,
+        frameWidth: Int,
+        frameHeight: Int,
+        strokes: Int,
+    ) {
+        pendingOcrHtml = OcrHtml.body(lines, frameWidth, frameHeight, strokes, ocrShots)
+        flushOcr()
+    }
+
+    /** OCR 页还没加载好就先等等。 */
+    private fun flushOcr() {
+        val html = pendingOcrHtml ?: return
+        if (!ocrWebReady) return
+        pendingOcrHtml = null
+        ocrWeb.evaluateJavascript("setContent(" + JSONObject.quote(html) + ")", null)
+        reportImages(ocrWeb, 1500)
+    }
+
+    /** 清空 OCR 页。 */
+    private fun clearOcrWeb() {
+        pendingOcrHtml = ""
+        flushOcr()
+    }
+
+    /**
+     * 网页里的图片直接从本地文件里给，不走网络。
+     *
+     * 内部地址是假域名，永远解析不出来；这里把它换成本机图片服务器存下来的那个文件。
+     * 走网络的话会被系统的明文流量策略拦掉，图片就成了一块破图。
+     */
+    private fun serveImage(url: String): WebResourceResponse? {
+        val name = LocalImages.fileName(url) ?: return null
+        val file = imageServer.fileOf(name)
+        if (!file.exists()) return null
+        return try {
+            WebResourceResponse("image/png", "utf-8", file.inputStream())
+        } catch (e: Throwable) {
+            Log.w(TAG, "读图片失败：" + name)
+            null
+        }
+    }
+
+    /**
+     * 网页初始化：能滚、能点图、点链接交给外面。
+     */
+    private fun setupWeb(web: WebView, onReady: () -> Unit) {
+
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.loadWithOverviewMode = false
+        web.settings.useWideViewPort = false
+        // 滚动条常驻：用户能拖着它上下翻
+        web.isVerticalScrollBarEnabled = true
+        // View.SCROLL_BARS_INSIDE：滚动条一直占着位置，不会滚一下就淡出
+        web.scrollBarStyle = 16
+        web.setBackgroundColor(0xFFFFFFFF.toInt())
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String) {
+                onReady()
+                reportImages(view, 1200)
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? = serveImage(request.url.toString())
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                val url = request.url.toString()
+                val zoom = zoomTargetOf(url)
+                if (zoom != null) {
+                    showImageBig(zoom)
+                    return true
+                }
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    openLink(url)
+                    return true
+                }
+                return true
+            }
+        }
+    }
+
+    /**
+     * 报一下页面里的图片有没有加载成功。
+     *
+     * 加载失败的图片在页面上只是一块空白，光看截图很难发现是哪个地址出了问题。
+     */
+    private fun reportImages(web: WebView, delayMs: Long) {
+        web.postDelayed({
+            val js = """(function(){var i=document.getElementsByTagName('img');var bad=0;var u=[];""" +
+                """for(var k=0;k<i.length;k++){if(!i[k].complete||i[k].naturalWidth===0){bad++;u.push(i[k].src);}}""" +
+                """return i.length+' imgs, '+bad+' failed'+(bad?(': '+u.join(' ')):'');})()"""
+            web.evaluateJavascript(js) { result ->
+                val text = result?.trim()?.trim('"') ?: return@evaluateJavascript
+                if (text.isNotEmpty()) Log.i(TAG, "网页图片：" + text)
+            }
+        }, delayMs)
+    }
+
+    /**
+     * 这个地址是不是要放大看。
+     *
+     * 图片放大用相对地址（zoom?u=...），网页的基准地址就是图片服务器，
+     * 所以点图片一定在应用里放大，不会跳到浏览器。
+     */
+    private fun zoomTargetOf(url: String): String? {
+        val marker = "/zoom?u="
+        val index = url.indexOf(marker)
+        if (index < 0) return null
+        val encoded = url.substring(index + marker.length)
+        if (encoded.isEmpty()) return null
+        return try {
+            java.net.URLDecoder.decode(encoded, "UTF-8")
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 手动截取一块画面，放进笔记。
+     *
+     * 自动那套已经把板书截好了；这个是补充：
+     * 画面上还有哪一块值得留，自己框一下。
+     */
+    private fun onCaptureClick() {
+        if (captureBusy) {
+            toast("正在截取，稍等")
+            return
+        }
+        captureBusy = true
+        frameGrabber.grab(this, videoView) { frame ->
+            runOnUiThread {
+                if (frame == null) {
+                    captureBusy = false
+                    toast("抓帧失败：画面还不可用")
+                    return@runOnUiThread
+                }
+                showCaptureDialog(frame)
+            }
+        }
+    }
+
+    /** 选区对话框：框一块出来，放进笔记。 */
+    private fun showCaptureDialog(frame: Bitmap) {
+        val dialog = Dialog(this)
+        dialog.setContentView(R.layout.dialog_capture)
+        val image = dialog.findViewById<ImageView>(R.id.capture_image)
+        val selector = dialog.findViewById<SelectRectView>(R.id.capture_rect)
+        image.setImageBitmap(frame)
+        dialog.findViewById<TextView>(R.id.capture_cancel).setOnClickListener {
+            dialog.dismiss()
+        }
+        dialog.findViewById<TextView>(R.id.capture_ok).setOnClickListener {
+            if (!selector.hasRect) {
+                toast("先在图上拖出一个框")
+                return@setOnClickListener
+            }
+            val crop = cropFromRect(frame, selector.rect, image)
+            if (crop == null) {
+                toast("这块取不出来")
+                return@setOnClickListener
+            }
+            val url = imageServer.save(crop, "shot")
+            crop.recycle()
+            if (url.isEmpty()) {
+                toast("存图失败")
+            } else {
+                noteTask.append("\n\n![截取的画面](" + url + ")\n")
+                toast("已放进笔记")
+            }
+            dialog.dismiss()
+        }
+        dialog.setOnDismissListener { captureBusy = false }
+        dialog.show()
+        dialog.window?.setLayout(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+    }
+
+    /**
+     * 按框选的区域，从原帧里裁出那一块。
+     *
+     * 图片是等比居中显示的，先算出它实际占的地方再换算回原帧坐标。
+     */
+    private fun cropFromRect(frame: Bitmap, rect: RectF, image: ImageView): Bitmap? {
+        val viewW = image.width.toFloat()
+        val viewH = image.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f || frame.width <= 0 || frame.height <= 0) return null
+        val scale = minOf(viewW / frame.width, viewH / frame.height)
+        val drawW = frame.width * scale
+        val drawH = frame.height * scale
+        val offsetX = (viewW - drawW) / 2f
+        val offsetY = (viewH - drawH) / 2f
+        val left = ((rect.left - offsetX) / scale).toInt().coerceIn(0, frame.width - 1)
+        val top = ((rect.top - offsetY) / scale).toInt().coerceIn(0, frame.height - 1)
+        val right = ((rect.right - offsetX) / scale).toInt().coerceIn(1, frame.width)
+        val bottom = ((rect.bottom - offsetY) / scale).toInt().coerceIn(1, frame.height)
+        val w = right - left
+        val h = bottom - top
+        if (w <= 1 || h <= 1) return null
+        return Bitmap.createBitmap(frame, left, top, w, h).copy(Bitmap.Config.ARGB_8888, false)
+    }
+
+    /**
+     * 点缩略图：放大看。
+     */
+    private fun showImageBig(url: String) {
+        val frame = FrameLayout(this)
+        frame.setBackgroundColor(0xFF101010.toInt())
+        val image = ImageView(this)
+        image.adjustViewBounds = true
+        image.scaleType = ImageView.ScaleType.FIT_CENTER
+        frame.addView(
+            image,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        // 提示怎么关掉
+        val hint = TextView(this)
+        hint.text = "点击空白处关闭"
+        hint.setTextColor(0xFFBDBDBD.toInt())
+        hint.setPadding(28, 24, 28, 12)
+        frame.addView(
+            hint,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP or android.view.Gravity.START,
+            ),
+        )
+        val dialog = Dialog(this)
+        dialog.setContentView(frame)
+        // 关掉要看手指按下和抬起是不是都在这张图上：
+        // 对话框是被这次点击弹起来的，系统会把同一个手势的抬起事件也送进来，
+        // 不挡一下的话，图刚打开就被自己关掉了。
+        var pressed = false
+        frame.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> pressed = true
+                MotionEvent.ACTION_UP -> {
+                    if (pressed) dialog.dismiss()
+                    pressed = false
+                }
+                MotionEvent.ACTION_CANCEL -> pressed = false
+            }
+            true
+        }
+        dialog.window?.setBackgroundDrawable(ColorDrawable(0xFF101010.toInt()))
+        dialog.show()
+        dialog.window?.setLayout(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        ImageLoader.load(url) {
+            val bitmap = ImageLoader.cached(url)
+            runOnUiThread { if (bitmap != null) image.setImageBitmap(bitmap) }
+        }
+    }
+
+    /** 网页的基准地址：图片服务器的本机地址。 */
+    private fun baseUrl(): String = LocalImages.BASE + "/"
+
+    /** 点链接：用系统浏览器打开。 */
+    private fun openLink(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (t: Throwable) {
+            toast("打不开这个链接")
+        }
+    }
+
+    /**
+     * 点标题：看看各种格式排出来是什么样子。
+     */
+    private fun showSampleNote() {
+        val sample = loadSampleNote()
+        if (sample.isBlank()) {
+            toast("没有示例文件")
+            return
+        }
+        val dialog = Dialog(this)
+        dialog.setContentView(R.layout.dialog_sample)
+        val web = dialog.findViewById<WebView>(R.id.sample_web)
+        // 和笔记页用同一套设置：能滚、能点图放大
+        setupWeb(web) {}
+        web.loadDataWithBaseURL(
+            baseUrl(),
+            WebPage.note(HtmlRender.html(sample)),
+            "text/html",
+            "utf-8",
+            null,
+        )
+        dialog.findViewById<TextView>(R.id.sample_close).setOnClickListener {
+            dialog.dismiss()
+        }
+        dialog.show()
+        dialog.window?.setLayout(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+    }
+
+    /**
+     * 读示例文件：把里面的图片地址换成图片服务器的实际地址。
+     */
+    private fun loadSampleNote(): String = try {
+        val text = assets.open("sample/markdown_sample.md").bufferedReader().use { it.readText() }
+        text.replace("{{IMG_BASE}}", imageServer.baseUrl())
+    } catch (t: Throwable) {
+        Log.w(TAG, "读示例文件失败：" + t.message)
+        ""
     }
 
     /**

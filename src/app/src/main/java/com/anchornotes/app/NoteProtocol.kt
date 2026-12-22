@@ -1,0 +1,198 @@
+package com.anchornotes.app
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 课堂笔记的提示词和请求体。
+ *
+ * 笔记是**增量**的：每次只把新讲出来的一段话和最新的板书送进去，
+ * 让模型在已有笔记的基础上补充和修正，而不是每次从头写一遍。
+ *
+ * 提示词的重点是**结构**：按主题分节、每条要点写成一句完整的话、
+ * 不许出现只有标签没有内容的条目。不然模型很容易退化成一大串条目，
+ * 看着像流水账而不是笔记。
+ */
+internal object NoteProtocol {
+
+    private const val SYSTEM =
+        "你是课堂笔记助手。把一堂课的现场材料整理成一份**结构清楚、能直接拿来复习**的 Markdown 课堂笔记。\n" +
+            "材料：【已有笔记】是到目前为止已经整理的笔记（可能是空的）；【新增转写】是刚刚讲出来的一段课堂原话，\n" +
+            "【板书】是老师在画面上手写或标注的内容，【画面】是课件画面上的印刷文字。\n" +
+            "输出规则：\n" +
+            "一、先按主题分节，每节用二级标题（## 主题名）。整份笔记至少 3 个二级标题，主题多了就多开节，不要把所有内容挤在一节里。\n" +
+            "二、每节写 2–5 条要点。每条要点是一句完整的话：要说清「是什么、为什么、起什么作用」，不要只写一个词或一个光杆标签。\n" +
+            "三、不许出现空条目：不要写「- 联系的定义：」这种只有标签、没有内容的条目，每一条都要能独立读懂。\n" +
+            "四、同一个主题下相近的内容合成一条，别为每一句话都单开一条；同一条内容也不要出现两次。\n" +
+            "五、重点要突出：关键术语用 **加粗**；成对或并列的内容（两个规律、两种属性、方法论之类）用 Markdown 表格对比；\n" +
+            "需要展开解释的地方写成两三句话的短段落，不要硬塞成条目。\n" +
+            "六、内容要全：课堂讲过的要点一个都不能漏（精简是写得短，不是写得少）；已有笔记里说错的按新材料改对，说漏的补上。\n" +
+            "七、【板书】和【画面】里的关键词是老师强调的重点，要写进对应的节里。\n" +
+            "八、【新增转写】里可能有错别字（语音识别常有的），先按上下文和术语纠正再写。\n" +
+            "九、【已有笔记】中间可能有「…（中间略）…」这样的省略号，那部分已经写过：不要重复它，也不要留下没有内容的空标题。\n" +
+            "十、只输出笔记本身：不要写「课堂笔记」这种总标题，直接从第一个二级标题开始；不要写解释性的话；不要用代码围栏包起来。\n" +
+            "十一、【图片】里是从画面上自动截下来的板书和圈画重点，括号里是这块图上的字：每一张都要写进笔记，用 ![]() 放在对应主题下面，地址原样保留；图上的字已经写进要点时，图就放在那个要点下面。\n" +
+            "十二、笔记里已有的图片要逐张判断还有没有必要留下：后面讲的内容已经把它说清楚、或者有更清楚的新图，就删掉旧图换成新图；仍然重要就原样保留，地址一个字都不能改。\n" +
+            "十三、不要用「这张图」「这个课件」「上面的内容」「这块板书」这种含糊的指代，要写清楚具体是什么：图里是哪句话、课件上写的是哪个概念、哪一段内容，直接写出来。"
+
+    /** 新增转写最多带这么多字，再多模型会漏重点。 */
+    const val MAX_ADDITION = 3000
+
+    /** 已有笔记最多带这么多字，太长的话后面的要点会被截掉。 */
+    const val MAX_PREVIOUS = 16000
+
+    /** 只有标签、没有内容的条目：比如「- 联系的定义：」。 */
+    private const val LABEL_MAX = 14
+
+    fun body(
+        previous: String,
+        addition: String,
+        ocr: OcrRefs,
+        spec: SynthModel,
+    ): String {
+        val user = StringBuilder()
+        if (previous.isNotBlank()) {
+            user.append("【已有笔记】\n")
+            if (degraded(previous)) {
+                user.append(
+                    "（这份已有笔记已经退化成平铺的条目列表，请在这次更新里按主题重新分节改写，" +
+                        "内容一条都不能丢，也不要留下没有内容的空条目。）\n",
+                )
+            }
+            user.append(takeNote(previous, MAX_PREVIOUS)).append('\n')
+        }
+        if (addition.isNotBlank()) {
+            user.append("【新增转写】\n").append(takeTail(addition, MAX_ADDITION)).append('\n')
+        }
+        if (ocr.board.isNotEmpty()) {
+            user.append("【板书】\n").append(ocr.board.joinToString("、")).append('\n')
+        }
+        if (ocr.scene.isNotEmpty()) {
+            user.append("【画面】\n").append(ocr.scene.joinToString("、")).append('\n')
+        }
+        if (ocr.images.isNotEmpty()) {
+            user.append("【图片】\n")
+            for ((index, url) in ocr.images.withIndex()) {
+                user.append("- ").append(url)
+                val note = ocr.imageNotes.getOrNull(index)
+                if (!note.isNullOrBlank()) user.append("（").append(note).append("）")
+                user.append('\n')
+            }
+        }
+        val existing = imagesIn(previous)
+        if (existing.isNotEmpty()) {
+            user.append("【现有图片】\n")
+            for (url in existing) {
+                user.append("- ").append(url).append('\n')
+            }
+        }
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", SYSTEM))
+            .put(JSONObject().put("role", "user").put("content", user.toString()))
+        val root = JSONObject()
+            .put("model", spec.name)
+            .put("messages", messages)
+            .put("stream", false)
+        if (spec.chat) {
+            root.put("max_tokens", (previous.length + addition.length) * 2 + 4096)
+            if (spec.thinkingOff) {
+                root.put("thinking", JSONObject().put("type", "disabled"))
+            } else if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        } else {
+            root.put("max_completion_tokens", (previous.length + addition.length) * 2 + 4096)
+            root.put("reasoning_effort", spec.reasoningEffort)
+        }
+        return root.toString()
+    }
+
+    /**
+     * 已有笔记：太长时两头都留。
+     *
+     * 头是标题结构（模型靠它延续原来的骨架），尾是刚写的新内容。
+     * 按行切，不把一条要点切成两半——切碎的条目会让模型以为那边有内容，
+     * 于是补一堆空条目上来。
+     */
+    internal fun takeNote(text: String, limit: Int): String {
+        val clean = text.trim()
+        if (clean.length <= limit) return clean
+        val lines = clean.split('\n')
+        val head = StringBuilder()
+        var headLen = 0
+        var i = 0
+        val headBudget = limit / 4
+        while (i < lines.size && headLen < headBudget) {
+            val line = lines[i]
+            head.append(line).append('\n')
+            headLen += line.length + 1
+            i++
+        }
+        val tail = ArrayList<String>()
+        var tailLen = 0
+        val tailBudget = limit - headBudget - 24
+        var j = lines.size - 1
+        while (j >= i && tailLen < tailBudget) {
+            val line = lines[j]
+            tail.add(0, line)
+            tailLen += line.length + 1
+            j--
+        }
+        return head.toString().trimEnd() +
+            "\n\n…（中间略）…\n\n" +
+            tail.joinToString("\n")
+    }
+
+    /** 新增转写：只从尾部取，新讲的内容在后面。 */
+    private fun takeTail(text: String, limit: Int): String {
+        val clean = text.trim()
+        if (clean.length <= limit) return clean
+        return "…（前略）" + clean.substring(clean.length - limit)
+    }
+
+    /** 图片的正则：把笔记里的图地址挑出来。 */
+    private val IMAGE_PATTERN = Regex("""!\[[^\]]*\]\(([^)\s]+)\)""")
+
+    /** 笔记里现在有哪些图。 */
+    internal fun imagesIn(markdown: String): List<String> {
+        if (markdown.isBlank()) return emptyList()
+        val out = ArrayList<String>()
+        for (match in IMAGE_PATTERN.findAll(markdown)) {
+            val url = match.groupValues[1]
+            if (url.isNotEmpty() && !out.contains(url)) out.add(url)
+        }
+        return out
+    }
+
+    /** 标题的个数。 */
+    internal fun headings(markdown: String): Int =
+        markdown.lines().count { it.trim().startsWith("#") }
+
+    /** 只有标签、没有内容的条目有几个。 */
+    internal fun emptyLabels(markdown: String): Int {
+        var count = 0
+        for (line in markdown.lines()) {
+            val s = line.trim()
+            if (!s.startsWith("- ")) continue
+            val body = s.removePrefix("- ").trim()
+            if (body.isEmpty()) {
+                count++
+                continue
+            }
+            if ((body.endsWith("：") || body.endsWith(":")) && body.length <= LABEL_MAX) count++
+        }
+        return count
+    }
+
+    /**
+     * 已有笔记是不是已经退化成平铺的条目列表。
+     *
+     * 退化了就让模型在这次更新里顺手重排，不然错的结构会一轮轮传下去。
+     */
+    internal fun degraded(markdown: String): Boolean {
+        if (markdown.isBlank()) return false
+        if (emptyLabels(markdown) >= 2) return true
+        val bullets = markdown.lines().count { it.trim().startsWith("- ") }
+        return headings(markdown) == 0 && bullets >= 8
+    }
+}

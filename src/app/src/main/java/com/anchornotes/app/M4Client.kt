@@ -105,6 +105,30 @@ class M4Client(
     }
 
     /**
+     * 课堂笔记：在已有笔记的基础上，按新讲出来的这段话和板书，补充并修正出一份新笔记。
+     *
+     * 笔记是增量的：每次都带着已有的笔记回去，让模型在上面改，而不是从头写。
+     */
+    fun note(previous: String, addition: String, ocr: OcrRefs): SynthCall {
+        val current = spec
+        val post = post(NoteProtocol.body(previous, addition, ocr, current), current.endpoint)
+        val body = post.body ?: return SynthCall(null, "", post.failure, post.retryable)
+        val problem = SynthProtocol.problem(body)
+        if (problem != null) {
+            if (problem.startsWith("1002")) coolDown()
+            return SynthCall(null, "", "接口报错：" + problem, true)
+        }
+        val content = SynthProtocol.content(body).orEmpty()
+        if (SynthProtocol.finishReason(body) == "length") {
+            return SynthCall(null, content, "正文被截断", false)
+        }
+        if (content.isBlank()) return SynthCall(null, "", "没有正文", false)
+        val text = SynthProtocol.text(content)
+            ?: return SynthCall(null, content, "模型没按格式输出", false)
+        return SynthCall(text, content, "", false)
+    }
+
+    /**
      * 低置信度复核：用最强的模型、默认思考强度，判断这一段哪些字没把握，并给出修正。
      * 不影响正在用的模型：复核有自己的规格（[SynthModels.strongest]）。
      */

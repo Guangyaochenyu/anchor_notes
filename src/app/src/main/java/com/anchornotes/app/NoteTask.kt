@@ -1,0 +1,145 @@
+package com.anchornotes.app
+
+import android.os.SystemClock
+import android.util.Log
+
+/**
+ * 课堂笔记：随着课堂进行，增量地长出来。
+ *
+ * 每隔一会儿看一次逐字稿：
+ * - 新讲出来的字攒够一批，就让模型在已有笔记上补充和修正；
+ * - 板书更新了也送一次（板书是老师强调的重点，最该进笔记）。
+ *
+ * 同一时刻只发一个请求：上一个回来了、处理完了才发下一个。
+ */
+class NoteTask(
+    private val client: M4Client,
+    /** 最新的逐字稿（校对后的全文）。 */
+    private val transcript: () -> String,
+    /** 最新的板书和课件画面。 */
+    private val ocr: () -> OcrRefs,
+    /** 笔记更新了。 */
+    private val onNote: (String) -> Unit,
+    /** 状态变化（给界面上的标题行用）。 */
+    private val onStatus: (String) -> Unit = {},
+) {
+
+    @Volatile
+    private var running = false
+    private var thread: Thread? = null
+
+    /** 已经吃进笔记的逐字稿长度。 */
+    private var notedUpTo = 0
+
+    /** 上一次用过的板书版本。 */
+    private var lastStamp = 0L
+
+    /** 上次生成笔记的时间。 */
+    private var lastAt = 0L
+
+    /**
+     * 手动往笔记里加东西（比如截下来的画面）。
+     *
+     * 追加在最后一段下面；下次增量更新会把它当成已有笔记的一部分带上去。
+     */
+    fun append(markdown: String) {
+        if (markdown.isBlank()) return
+        val joined = this.markdown.trimEnd() + "\n\n" + markdown.trim() + "\n"
+        this.markdown = joined.trimStart()
+        onNote(this.markdown)
+    }
+
+    /**
+     * 初始内容：比如用来试渲染的示例文件。
+     *
+     * 放在最前面当已有笔记，之后的增量更新会把它一起带上去。
+     */
+    fun setInitial(markdown: String) {
+        if (markdown.isBlank()) return
+        this.markdown = markdown
+        onNote(markdown)
+    }
+
+    /** 现在这份笔记。 */
+    @Volatile
+    private var markdown = ""
+
+    /** 现在这份笔记。 */
+    fun current(): String = markdown
+
+    fun start() {
+        if (running) return
+        running = true
+        thread = Thread { loop() }.apply {
+            isDaemon = true
+            name = "note-task"
+            start()
+        }
+    }
+
+    fun stop() {
+        running = false
+        val worker = thread
+        thread = null
+        try {
+            worker?.join(1500)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun loop() {
+        while (running) {
+            try {
+                tick()
+            } catch (t: Throwable) {
+                Log.w(TAG, "笔记任务出错：" + t.message)
+            }
+            SystemClock.sleep(TICK_MS)
+        }
+    }
+
+    private fun tick() {
+        if (!client.available()) return
+        val text = transcript()
+        val refs = ocr()
+        val added = text.length - notedUpTo
+        val boardChanged = refs.stamp != lastStamp && refs.stamp > 0L
+        val now = SystemClock.uptimeMillis()
+        val enough = added >= MIN_CHARS
+        val waited = now - lastAt >= MAX_INTERVAL_MS
+        val boardReady = boardChanged && now - lastAt >= BOARD_MIN_INTERVAL_MS
+        if (added <= 0 && !boardChanged) return
+        if (!enough && !waited && !boardReady) return
+        // 只带了新增的那一段：模型在已有笔记上改
+        val addition = if (added > 0) text.substring(notedUpTo.coerceIn(0, text.length)) else ""
+        val started = now
+        val call = client.note(markdown, addition, refs)
+        if (call.text == null) {
+            onStatus("笔记没更新：" + call.failure)
+            return
+        }
+        markdown = call.text
+        notedUpTo = text.length
+        lastStamp = refs.stamp
+        lastAt = SystemClock.uptimeMillis()
+        onNote(markdown)
+        Log.i(TAG, "课堂笔记已更新：" + markdown.length + " 字，耗时 " + (lastAt - started) + " ms")
+        onStatus("课堂笔记 · 刚更新（" + (lastAt - started) + " ms）")
+    }
+
+    private companion object {
+        private const val TAG = "AnchorNotes"
+
+        /** 隔多久看一次。 */
+        const val TICK_MS = 3000L
+
+        /** 新讲出来的字攒够这么多就更新一次。 */
+        const val MIN_CHARS = 150
+
+        /** 最多隔这么久就该更新一次，别让笔记落后太多。 */
+        const val MAX_INTERVAL_MS = 45_000L
+
+        /** 板书变了以后，等这么久再更新，免得连着点几次 OCR 就连发几轮。 */
+        const val BOARD_MIN_INTERVAL_MS = 8000L
+    }
+}

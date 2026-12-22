@@ -26,7 +26,7 @@
         android:layout_weight="3"
         android:max="1000" />
 
-    <!-- 剩余区域：一个文本框，上方标出这一轮在做什么 -->
+    <!-- 剩余区域：四个页面轮着显示 -->
     <LinearLayout
         android:id="@+id/transcript_area"
         android:layout_width="match_parent"
@@ -47,55 +47,151 @@
             android:textColor="@color/model_name_text"
             android:textSize="12sp" />
 
-        <TextView
-            android:id="@+id/transcript"
+        <!-- 四页：原稿 / 笔记 / 译文 / 画面文字 -->
+        <FrameLayout
+            android:id="@+id/text_pages"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1"
-            android:background="@color/transcript_background"
-            android:gravity="top|start"
-            android:padding="10dp"
-            android:scrollbars="vertical"
-            android:textColor="@color/transcript_text"
-            android:textSize="14sp" />
+            android:layout_weight="1">
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="@color/section_divider" />
+            <!-- 第一页：带修改痕迹的逐字稿 -->
+            <LinearLayout
+                android:id="@+id/page_transcript"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical">
 
-        <!-- 下半部分：修改后的文本：删掉的字不显示，其余都是黑色，公式照常渲染 -->
-        <TextView
-            android:id="@+id/synth_result"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
-            android:background="@color/transcript_background"
-            android:gravity="top|start"
-            android:hint="@string/synth_hint"
-            android:padding="10dp"
-            android:scrollbars="vertical"
-            android:textColor="@color/transcript_text"
-            android:textSize="14sp" />
+                <TextView
+                    android:id="@+id/transcript"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:background="@color/transcript_background"
+                    android:gravity="top|start"
+                    android:padding="10dp"
+                    android:scrollbars="vertical"
+                    android:textColor="@color/transcript_text"
+                    android:textSize="14sp" />
+            </LinearLayout>
 
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="@color/section_divider" />
+            <!-- 第二页：课堂笔记（Markdown 排版） -->
+            <LinearLayout
+                android:id="@+id/page_note"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical"
+                android:visibility="gone">
 
-        <!-- 第三栏：截帧 OCR 认出来的文字，只保留最新一次 -->
-        <TextView
-            android:id="@+id/ocr_result"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
-            android:background="@color/transcript_background"
-            android:gravity="top|start"
-            android:hint="@string/ocr_hint"
-            android:padding="10dp"
-            android:scrollbars="vertical"
-            android:textColor="@color/transcript_text"
-            android:textSize="14sp" />
+                <TextView
+                    android:id="@+id/note_header"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@color/model_name_background"
+                    android:paddingStart="12dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="2dp"
+                    android:singleLine="true"
+                    android:textColor="@color/model_name_text"
+                    android:textSize="12sp" />
+
+                <WebView
+                    android:id="@+id/note_web"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:background="@color/transcript_background" />
+            </LinearLayout>
+
+            <!-- 第三页：修改后的逐字稿 -->
+            <LinearLayout
+                android:id="@+id/page_synth"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/synth_header"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@color/model_name_background"
+                    android:paddingStart="12dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="2dp"
+                    android:singleLine="true"
+                    android:text="@string/page_synth_title"
+                    android:textColor="@color/model_name_text"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/synth_result"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:background="@color/transcript_background"
+                    android:gravity="top|start"
+                    android:hint="@string/synth_hint"
+                    android:padding="10dp"
+                    android:scrollbars="vertical"
+                    android:textColor="@color/transcript_text"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <!-- 第四页：画面上认出来的文字 -->
+            <LinearLayout
+                android:id="@+id/page_ocr"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/ocr_header"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="@color/model_name_background"
+                        android:paddingStart="12dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="12dp"
+                        android:paddingBottom="2dp"
+                        android:singleLine="true"
+                        android:text="@string/page_ocr_title"
+                        android:textColor="@color/model_name_text"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/capture_button"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@color/ocr_button_enabled"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingTop="4dp"
+                        android:paddingEnd="12dp"
+                        android:paddingBottom="4dp"
+                        android:text="@string/capture_button"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <WebView
+                    android:id="@+id/ocr_web"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:background="@color/transcript_background" />
+            </LinearLayout>
+        </FrameLayout>
 
     </LinearLayout>
 
@@ -106,7 +202,7 @@
         android:layout_height="0dp"
         android:layout_weight="6" />
 
-    <!-- 6% 按钮区：左边按住录音，右边截帧做 OCR -->
+    <!-- 6% 按钮区：左边录音和识别，右边四个切换文字区 -->
     <LinearLayout
         android:id="@+id/mic_bar"
         android:layout_width="match_parent"
@@ -118,7 +214,7 @@
             android:id="@+id/mic_button"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1"
+            android:layout_weight="2"
             android:background="@color/mic_button_disabled"
             android:clickable="true"
             android:focusable="true"
@@ -162,7 +258,7 @@
             android:id="@+id/ocr_button"
             android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_weight="1"
+            android:layout_weight="2"
             android:background="@color/ocr_button_enabled"
             android:clickable="true"
             android:focusable="true"
@@ -201,6 +297,58 @@
                     android:textSize="10sp" />
             </LinearLayout>
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/tab_transcript"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/tab_inactive"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="@string/tab_transcript"
+            android:textColor="@color/tab_inactive_text"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tab_note"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/tab_inactive"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="@string/tab_note"
+            android:textColor="@color/tab_inactive_text"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tab_synth"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/tab_inactive"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="@string/tab_synth"
+            android:textColor="@color/tab_inactive_text"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tab_ocr"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@color/tab_inactive"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="@string/tab_ocr"
+            android:textColor="@color/tab_inactive_text"
+            android:textSize="13sp" />
     </LinearLayout>
 
 </com.anchornotes.app.VideoColumnLayout>

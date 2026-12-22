@@ -5,6 +5,21 @@
     <string name="mic_icon_desc">麦克风</string>
     <string name="synth_hint">修改后的文本会显示在这里</string>
     <string name="ocr_hint">点右下角按钮识别当前画面里的文字，结果显示在这里</string>
+    <string name="note_hint">讲着讲着，课堂笔记就长出来了</string>
     <string name="ocr_icon_desc">截帧识别</string>
     <string name="ocr_title">截帧 OCR</string>
+    <string name="tab_transcript">原稿</string>
+    <string name="tab_note">笔记</string>
+    <string name="tab_synth">译文</string>
+    <string name="tab_ocr">OCR</string>
+    <string name="page_synth_title">修改后的逐字稿</string>
+    <string name="page_ocr_title">画面上的文字（自动识别）</string>
+    <string name="capture_button">截取画面</string>
+    <string name="capture_hint">在图上拖动，框出要留在笔记里的那一块</string>
+    <string name="capture_ok">放入笔记</string>
+    <string name="capture_cancel">取消</string>
+    <string name="capture_image_desc">截取的画面</string>
+    <string name="note_header_hint">点此看排版示例</string>
+    <string name="sample_title">排版示例：表格、图片、代码块都在这里</string>
+    <string name="sample_close">关闭</string>
 </resources>

@@ -1,0 +1,46 @@
+package com.anchornotes.app
+
+import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.parser.Parser
+import org.commonmark.renderer.html.HtmlRenderer
+
+/**
+ * Markdown 渲染成 HTML。
+ *
+ * 表格交给 HTML 自己排：真表格，有边框、表头底色、列能自动换行。
+ * 这些在文本框里做不到——文本框只能拿空格凑对齐，列一宽就散了。
+ */
+object HtmlRender {
+
+    /** 表格和删除线。 */
+    private val extensions = listOf(TablesExtension.create(), StrikethroughExtension.create())
+
+    /** Markdown -> HTML。 */
+    fun html(markdown: String): String {
+        if (markdown.isBlank()) return ""
+        val parser = Parser.builder().extensions(extensions).build()
+        val document = parser.parse(markdown)
+        val renderer = HtmlRenderer.builder().extensions(extensions).build()
+        return linkImages(renderer.render(document))
+    }
+
+    /**
+     * 图片：定好宽居中排，外面套一层链接。
+     *
+     * 宽高写在内联样式里，网页样式表偶尔会不生效，内联的稳。
+     * 放大用相对地址：网页的基准地址就是图片服务器，
+     * 这样点图片一定在应用里放大，不会跳到浏览器。
+     */
+    private fun linkImages(body: String): String {
+        val pattern = Regex("<img\\s+src=\\\"([^\\\"]+)\\\"\\s+alt=\\\"([^\\\"]*)\\\"[^>]*>")
+        return pattern.replace(body) { match ->
+            val url = match.groupValues[1]
+            val alt = match.groupValues[2]
+            val zoom = "zoom?u=" + java.net.URLEncoder.encode(url, "UTF-8")
+            "<a href=\"" + zoom + "\">" +
+                "<img src=\"" + LocalImages.internal(url) + "\" alt=\"" + alt + "\" " +
+                "style=\"width:60%;max-width:100%;display:block;margin:.5em auto;\" /></a>"
+        }
+    }
+}

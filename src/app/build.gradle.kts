@@ -94,4 +94,9 @@ dependencies {
     // 离线 OCR 的推理框架：只有 Java 层用官方 AAR，
     // native 库继续用包里已有的 onnxruntime 1.28.2（AAR 里那份同名文件取包内这份）
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
+    // Markdown 解析：课堂笔记要显示成真正的排版，不能是一堆井号和星号
+    implementation("org.commonmark:commonmark:0.22.0")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.22.0")
+    // 删除线：GFM 的一部分，笔记里偶尔要标掉作废的要点
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.22.0")
 }
