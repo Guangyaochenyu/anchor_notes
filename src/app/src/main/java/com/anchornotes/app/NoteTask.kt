@@ -22,6 +22,10 @@ class NoteTask(
     private val onNote: (String) -> Unit,
     /** 状态变化（给界面上的标题行用）。 */
     private val onStatus: (String) -> Unit = {},
+    /** 给笔记标时间用的时间线。 */
+    private val timeline: NoteTimeline? = null,
+    /** 每一秒有多少条笔记用到了它：密度曲线靠它画。 */
+    private val onDensity: (IntArray) -> Unit = {},
 ) {
 
     @Volatile
@@ -46,7 +50,7 @@ class NoteTask(
         if (markdown.isBlank()) return
         val joined = this.markdown.trimEnd() + "\n\n" + markdown.trim() + "\n"
         this.markdown = joined.trimStart()
-        onNote(this.markdown)
+        publish()
     }
 
     /**
@@ -57,6 +61,7 @@ class NoteTask(
     fun setInitial(markdown: String) {
         if (markdown.isBlank()) return
         this.markdown = markdown
+        // 示例文件不是课堂内容，不标时间
         onNote(markdown)
     }
 
@@ -66,6 +71,20 @@ class NoteTask(
 
     /** 现在这份笔记。 */
     fun current(): String = markdown
+
+    /**
+     * 把笔记发出去：每一段标上它来自视频的哪一刻，顺带报一下用到了哪些时间段。
+     */
+    private fun publish() {
+        val line = timeline
+        if (line == null) {
+            onNote(markdown)
+            return
+        }
+        val result = NoteStamps.stamp(markdown, line.snapshot())
+        onNote(result.markdown)
+        onDensity(result.density)
+    }
 
     fun start() {
         if (running) return
@@ -122,7 +141,7 @@ class NoteTask(
         notedUpTo = text.length
         lastStamp = refs.stamp
         lastAt = SystemClock.uptimeMillis()
-        onNote(markdown)
+        publish()
         Log.i(TAG, "课堂笔记已更新：" + markdown.length + " 字，耗时 " + (lastAt - started) + " ms")
         onStatus("课堂笔记 · 刚更新（" + (lastAt - started) + " ms）")
     }

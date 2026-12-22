@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.FileInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -19,7 +21,7 @@ import java.net.Socket
  *
  * 端口固定在 8765 起步：端口一变，笔记里已经写下的地址就失效了。
  */
-class ImageServer(private val dir: File) {
+class ImageServer(private val dir: File, private val videoDir: File = dir) {
 
     companion object {
         const val HOST = "127.0.0.1"
@@ -94,6 +96,19 @@ class ImageServer(private val dir: File) {
     fun urlOf(name: String): String = "${baseUrl()}/img/$name"
 
     /**
+     * 视频的地址：给播放器用。
+     *
+     * 文件还在下的时候这个地址照样能播：下多少给多少。
+     */
+    fun videoUrlOf(name: String): String = "${baseUrl()}/video/$name"
+
+    /** 这个视频还在下吗：下到哪儿了问 VideoLoader。 */
+    private fun isVideoGrowing(name: String): Boolean = VideoLoader.isGrowing()
+
+    /** 这个视频一共多大。 */
+    private fun totalOf(name: String): Long = VideoLoader.totalOf()
+
+    /**
      * 存一张图，返回它的地址。
      *
      * 名字带序号和时间，不会互相覆盖。
@@ -141,12 +156,18 @@ class ImageServer(private val dir: File) {
     private fun serve(client: Socket) {
         try {
             client.use {
-                val input = it.getInputStream()
-                val request = input.bufferedReader().readLine() ?: return
+                val reader = it.getInputStream().bufferedReader()
+                val request = reader.readLine() ?: return
+                val headers = readHeaders(reader)
                 val path = request.split(" ").getOrNull(1) ?: return
                 Log.i(TAG, "图片请求：" + path)
                 if (path == "/" || path.startsWith("/?")) {
                     writeIndex(it)
+                    return
+                }
+                // 视频：文件还在下的时候也照样给
+                if (path.startsWith("/video/")) {
+                    serveVideo(it, path.substringAfter("/video/").substringBefore("?"), headers)
                     return
                 }
                 val name = path.substringAfter("/img/").substringBefore("?")
@@ -174,6 +195,108 @@ class ImageServer(private val dir: File) {
         } catch (e: IOException) {
             Log.w(TAG, "回图片出错：" + e.message)
         }
+    }
+
+    /** 把请求头读完：视频那边要看出播放器从哪儿开始读。 */
+    private fun readHeaders(reader: BufferedReader): Map<String, String> {
+        val headers = HashMap<String, String>()
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) break
+            val i = line.indexOf(':')
+            if (i > 0) headers[line.substring(0, i).trim().lowercase()] = line.substring(i + 1).trim()
+        }
+        return headers
+    }
+
+    /**
+     * 回一个视频。
+     *
+     * 播放器会带 Range 来问「从第几个字节开始」。
+     * 文件还在下的时候，读到末尾要等着：下多了再接着给，
+     * 不然播放器会以为视频放完了。
+     */
+    private fun serveVideo(client: Socket, name: String, headers: Map<String, String>) {
+        if (name.isEmpty() || name.contains("..")) {
+            writeText(client, "404 没有这个视频")
+            return
+        }
+        if (!videoFile(name).exists() && VideoLoader.isGrowing()) {
+            // 文件刚摆出来播放器就连上来了：等它出现
+            var waited = 0
+            while (waited < 10000 && !videoFile(name).exists()) {
+                try {
+                    Thread.sleep(200)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                waited += 200
+            }
+        }
+        if (!videoFile(name).exists()) {
+            Log.w(TAG, "视频没有：" + name)
+            writeText(client, "404 没有这个视频")
+            return
+        }
+        val total = totalOf(name)
+        val size = if (total > 0L) total else videoFile(name).length()
+        var start = 0L
+        val range = headers["range"] ?: ""
+        if (range.startsWith("bytes=")) {
+            val spec = range.removePrefix("bytes=").substringBefore('-').trim()
+            start = spec.toLongOrNull() ?: 0L
+        }
+        val head = StringBuilder()
+        if (start > 0L) {
+            head.append("HTTP/1.1 206 Partial Content\r\n")
+            head.append("Content-Range: bytes ").append(start).append('-')
+                .append((size - 1).coerceAtLeast(start)).append('/').append(size).append("\r\n")
+        } else {
+            head.append("HTTP/1.1 200 OK\r\n")
+        }
+        head.append("Content-Type: video/mp4\r\n")
+        head.append("Content-Length: ").append((size - start).coerceAtLeast(0L)).append("\r\n")
+        head.append("Accept-Ranges: bytes\r\n")
+        head.append("Cache-Control: no-cache\r\n\r\n")
+        val out = BufferedOutputStream(client.getOutputStream())
+        out.write(head.toString().toByteArray())
+        out.flush()
+        var offset = start
+        while (offset < size) {
+            val file = videoFile(name)
+            if (!file.exists()) break
+            val available = file.length()
+            if (offset >= available) {
+                // 到了现在下到的位置：还在下就等着
+                if (!isVideoGrowing(name)) break
+                try {
+                    Thread.sleep(300)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+            FileInputStream(file).use { input ->
+                input.skip(offset)
+                val buf = ByteArray(128 * 1024)
+                while (offset < size) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    val len = minOf(n.toLong(), size - offset).toInt()
+                    out.write(buf, 0, len)
+                    offset += len
+                }
+            }
+            out.flush()
+            if (!isVideoGrowing(name) && offset >= videoFile(name).length()) break
+        }
+        out.flush()
+    }
+
+    /** 视频文件：下到一半的是 .part，下完了改了名。 */
+    private fun videoFile(name: String): File {
+        val part = File(videoDir, name + ".part")
+        return if (part.exists()) part else File(videoDir, name)
     }
 
     /**

@@ -18,13 +18,15 @@ class VideoTranscriberTest {
     @Test
     fun twoModelsTranscribeVideoAudio() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        // 视频放在测试包里：应用包不再内置视频
+        val testContext = InstrumentationRegistry.getInstrumentation().context
         val started = SystemClock.uptimeMillis()
         val specs = ModelCatalog.offline
         val texts = arrayOfNulls<String>(specs.size)
         val engines = specs.map { AsrEngines.create(it, assets) }
         val transcribers = engines.indices.map { i ->
             VideoTranscriber(
-                assets.openFd(VIDEO_ASSET), // 每个转写器独占一份 fd
+                VideoSource(testContext, null, VIDEO_ASSET).open(), // 每个转写器独占一份
                 engines[i],
                 START_US,
                 { SystemClock.uptimeMillis() - started },

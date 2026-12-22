@@ -24,15 +24,15 @@ class VideoAudioProbeTest {
 
     @Test
     fun independentExtractors() {
-        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val testContext = InstrumentationRegistry.getInstrumentation().context
         val results = arrayOfNulls<String>(THREADS)
         val trackCounts = IntArray(THREADS)
         val threads = (0 until THREADS).map { i ->
             Thread {
                 try {
-                    val source = assets.openFd(VIDEO_ASSET)
+                    val source = VideoSource(testContext, null, VIDEO_ASSET).open()
                     val extractor = MediaExtractor()
-                    extractor.setDataSource(source.fileDescriptor, source.startOffset, source.length)
+                    source.applyTo(extractor)
                     trackCounts[i] = extractor.trackCount
                     val tracks = (0 until extractor.trackCount).map {
                         extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)
@@ -57,10 +57,10 @@ class VideoAudioProbeTest {
 
     @Test
     fun audioEnergy() {
-        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
-        val source = assets.openFd(VIDEO_ASSET)
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        val source = VideoSource(testContext, null, VIDEO_ASSET).open()
         val extractor = MediaExtractor()
-        extractor.setDataSource(source.fileDescriptor, source.startOffset, source.length)
+        source.applyTo(extractor)
         val track = (0 until extractor.trackCount).first {
             (extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")
         }

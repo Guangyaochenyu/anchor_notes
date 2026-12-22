@@ -37,7 +37,8 @@ object WebPage {
         "hr { border: none; border-top: 1px solid #d0d4d8; margin: 1em 0; }\n" +
         "a { color: #1a73e8; text-decoration: none; }\n" +
         "img { width: 60%; max-width: 100%; display: block; margin: .5em auto;" +
-        " border-radius: 4px; border: 1px solid #e0e0e0; }\n"
+        " border-radius: 4px; border: 1px solid #e0e0e0; }\n" +
+        ".ts { color: #b3b3b3; font-size: .8em; margin-left: .4em; font-weight: normal; }\n"
 
     /** OCR 页的样式：按坐标绝对定位。 */
     private const val OCR_STYLE =

@@ -1,6 +1,5 @@
 package com.anchornotes.app
 
-import android.content.res.AssetFileDescriptor
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodec.BufferInfo
@@ -21,9 +20,12 @@ import android.util.Log
  * [source] 由本类独占，并在 [run] 结束时关闭。三个线程必须各开一份：
  * 共用同一个 fd 时，MediaExtractor 创建时会互相踩文件偏移，实测有线程直接打不开、
  * 或者打开后轨道列表是空的。
+ *
+ * 边下边播的时候数据是一段一段来的：读到当前末尾不算完，
+ * 只要视频还在下，就等它下一点、换个解码器接着读。
  */
 class VideoTranscriber(
-    private val source: AssetFileDescriptor,
+    private val source: VideoSource.Handle,
     private val engine: AsrEngine,
     private val startUs: Long,
     private val playbackMs: () -> Long,
@@ -85,15 +87,31 @@ class VideoTranscriber(
             var pendingTimeUs = -1L
             var inputDone = false
             var outputDone = false
+            // 最后一次喂进去的样本时间：数据读完了要靠它接着读
+            var lastTimeUs = -1L
 
             while (mode != Mode.STOPPED && !outputDone) {
+                val ex = extractor ?: break
+                val cd = codec ?: break
                 if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                    val inIndex = cd.dequeueInputBuffer(CODEC_TIMEOUT_US)
                     if (inIndex >= 0) {
-                        val buffer = codec.getInputBuffer(inIndex)
-                        val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
+                        val buffer = cd.getInputBuffer(inIndex)
+                        val size = if (buffer == null) -1 else ex.readSampleData(buffer, 0)
                         if (size < 0) {
-                            codec.queueInputBuffer(
+                            // 读到当前末尾了。视频还在下的话：等它下一点，换个解码器接着读。
+                            val resumed = reopen(ex, cd, lastTimeUs)
+                            if (resumed != null) {
+                                // 旧解码器已经扔了，这个 buffer 还不还回去都无所谓
+                                try {
+                                    cd.queueInputBuffer(inIndex, 0, 0, 0, 0)
+                                } catch (_: Throwable) {
+                                }
+                                extractor = resumed.first
+                                codec = resumed.second
+                                continue
+                            }
+                            cd.queueInputBuffer(
                                 inIndex,
                                 0,
                                 0,
@@ -102,16 +120,17 @@ class VideoTranscriber(
                             )
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
+                            lastTimeUs = ex.sampleTime
+                            cd.queueInputBuffer(inIndex, 0, size, lastTimeUs, 0)
+                            ex.advance()
                         }
                     }
                 }
 
-                val outIndex = codec.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
+                val outIndex = cd.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val out = codec.outputFormat
+                        val out = cd.outputFormat
                         val rate = out.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         val channels = out.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         resampler = AudioResampler(rate, channels)
@@ -120,7 +139,7 @@ class VideoTranscriber(
 
                     outIndex >= 0 -> {
                         if (info.size > 0 && resampler != null) {
-                            val buffer = codec.getOutputBuffer(outIndex)
+                            val buffer = cd.getOutputBuffer(outIndex)
                             if (buffer != null) {
                                 buffer.position(info.offset)
                                 buffer.limit(info.offset + info.size)
@@ -136,7 +155,7 @@ class VideoTranscriber(
                                 pendingSize += samples.size
                             }
                         }
-                        codec.releaseOutputBuffer(outIndex, false)
+                        cd.releaseOutputBuffer(outIndex, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                             outputDone = true
                         }
@@ -199,6 +218,85 @@ class VideoTranscriber(
     }
 
     /**
+     * 数据暂时读完了，但视频还在下：等一会儿，重新打开音轨接着读。
+     *
+     * 返回新的 extractor 和 codec；不等了或者打不开就返回 null（旧的还能用）。
+     */
+    private fun reopen(
+        oldExtractor: MediaExtractor,
+        oldCodec: MediaCodec,
+        atUs: Long,
+    ): Pair<MediaExtractor, MediaCodec>? {
+        // 视频还在下才等
+        if (!source.hasMore()) return null
+        var waited = 0L
+        while (waited < MORE_WAIT_MS) {
+            if (mode == Mode.STOPPED) return null
+            SystemClock.sleep(MORE_POLL_MS)
+            waited += MORE_POLL_MS
+            if (!source.hasMore()) return null
+        }
+        // 等到了：新开一份音轨
+        val ex = openExtractor() ?: return null
+        val track = findAudioTrack(ex)
+        if (track < 0) {
+            releaseQuietly(ex)
+            return null
+        }
+        ex.selectTrack(track)
+        val format = ex.getTrackFormat(track)
+        val mime = format.getString(MediaFormat.KEY_MIME)
+        if (mime == null) {
+            releaseQuietly(ex)
+            return null
+        }
+        try {
+            format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        } catch (_: Throwable) {
+        }
+        try {
+            ex.seekTo(atUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        } catch (_: Throwable) {
+        }
+        val decoder = try {
+            MediaCodec.createDecoderByType(mime)
+        } catch (t: Throwable) {
+            releaseQuietly(ex)
+            return null
+        }
+        try {
+            decoder.configure(format, null, null, 0)
+            decoder.start()
+        } catch (t: Throwable) {
+            try {
+                decoder.release()
+            } catch (_: Throwable) {
+            }
+            releaseQuietly(ex)
+            return null
+        }
+        // 新的起来了，旧的才扔
+        try {
+            oldCodec.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            oldCodec.release()
+        } catch (_: Throwable) {
+        }
+        releaseQuietly(oldExtractor)
+        Log.i(TAG, "接着读：从 " + atUs / 1000L + " ms 继续")
+        return Pair(ex, decoder)
+    }
+
+    private fun releaseQuietly(extractor: MediaExtractor?) {
+        try {
+            extractor?.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
      * 打开音轨。创建过程串行化，失败或读不到音频流就重试几次。
      * 返回的 extractor 已经确认里面有音频流。
      */
@@ -207,7 +305,7 @@ class VideoTranscriber(
             val extractor = try {
                 synchronized(EXTRACTOR_LOCK) {
                     val created = MediaExtractor()
-                    created.setDataSource(source.fileDescriptor, source.startOffset, source.length)
+                    source.applyTo(created)
                     created
                 }
             } catch (t: Throwable) {
@@ -217,10 +315,7 @@ class VideoTranscriber(
             if (extractor != null) {
                 if (findAudioTrack(extractor) >= 0) return extractor
                 Log.w(TAG, "第 $attempt 次打开的音轨里没有音频流")
-                try {
-                    extractor.release()
-                } catch (_: Throwable) {
-                }
+                releaseQuietly(extractor)
             }
             if (attempt < OPEN_ATTEMPTS) SystemClock.sleep(RETRY_SLEEP_MS)
         }
@@ -270,6 +365,9 @@ class VideoTranscriber(
         const val PACE_SLEEP_MS = 20L
         const val OPEN_ATTEMPTS = 3
         const val RETRY_SLEEP_MS = 200L
+        /** 数据读完了但还在下：最多等这么久。 */
+        const val MORE_WAIT_MS = 10_000L
+        const val MORE_POLL_MS = 500L
 
         /** MediaExtractor 的创建要一个一个来。 */
         val EXTRACTOR_LOCK = Any()

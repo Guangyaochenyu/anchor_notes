@@ -9,6 +9,8 @@ import android.util.Log
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
 import android.view.Window
 
 /**
@@ -31,9 +33,24 @@ class FrameGrabber {
      */
     fun grab(
         activity: Activity,
-        surfaceView: SurfaceView,
+        view: View,
         onResult: (Bitmap?) -> Unit,
     ) {
+        if (view is TextureView) {
+            // TextureView 的当前帧直接就能拿：不用等合成，也不带上面的浮层
+            val frame = try {
+                view.getBitmap()
+            } catch (t: Throwable) {
+                null
+            }
+            onResult(frame)
+            return
+        }
+        val surfaceView = view as? SurfaceView
+        if (surfaceView == null) {
+            onResult(null)
+            return
+        }
         val width = surfaceView.width
         val height = surfaceView.height
         if (width <= 0 || height <= 0) {

@@ -9,6 +9,7 @@
 /src/app/src/main/assets/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/*.onnx
 /src/app/src/main/assets/silero_vad.onnx
 /src/app/src/main/assets/*.mp4
+/src/app/src/androidTest/assets/*.mp4
 
 # 本地开发工具目录：只有少数几个脚本长期有用，其余都是本地产物
 # 和一次性调试脚本。目录名带点，所以规则要写 /.tools/

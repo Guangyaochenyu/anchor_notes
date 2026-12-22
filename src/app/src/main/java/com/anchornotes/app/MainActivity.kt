@@ -2,10 +2,11 @@ package com.anchornotes.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.content.res.AssetFileDescriptor
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -31,26 +32,32 @@ import android.text.Spanned
 import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.Surface
+import android.graphics.SurfaceTexture
+import android.view.TextureView
 import android.view.View
 import org.json.JSONObject
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
-/** 打包进 APK 的视频。 */
+/** 测试用的视频：放在测试包里，应用包不再内置视频。 */
 internal const val VIDEO_ASSET = "a.mp4"
+
+/** 要播的视频链接记在哪。 */
+internal const val KEY_VIDEO_LINK = "video_link"
 
 /** 课件画面上的文字最多带多少条进校对请求：太多会淹没提示词。 */
 internal const val SCENE_REF_LIMIT = 30
@@ -64,7 +71,19 @@ internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 class MainActivity : Activity() {
 
     private lateinit var rootLayout: VideoColumnLayout
-    private lateinit var videoView: SurfaceView
+    private lateinit var videoView: TextureView
+    /** 视频那一块：播放器加上盖在上面的链接和进度。 */
+    private lateinit var videoBox: FrameLayout
+    /** 没下好时盖在视频上的那块。 */
+    private lateinit var videoPanel: View
+    /** 视频标题。 */
+    private lateinit var videoTitle: TextView
+    /** 下载状态。 */
+    private lateinit var videoStatus: TextView
+    /** 右上角那个链接：点了去 B 站，长按换链接。 */
+    private lateinit var videoBadge: TextView
+    private lateinit var videoBar: View
+    private lateinit var videoBarText: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var statusPanel: StatusPanelView
     private lateinit var box: TextView
@@ -73,6 +92,12 @@ class MainActivity : Activity() {
 
     /** 课堂笔记那页：Markdown 排版后的网页，表格是真表格。 */
     private lateinit var noteWeb: WebView
+
+    /** 笔记进度曲线：视频进度条下面那条。 */
+    private lateinit var noteCurve: NoteCurveView
+
+    /** 课堂素材的时间线：每段内容来自视频的哪一刻。 */
+    private val timeline = NoteTimeline()
 
     /** 笔记区的标题行：显示笔记的更新状态。 */
     private lateinit var noteHeader: TextView
@@ -181,7 +206,6 @@ class MainActivity : Activity() {
     // ---------- 视频 ----------
 
     private lateinit var player: MediaPlayer
-    private var videoSource: AssetFileDescriptor? = null
     private var prepareStarted = false
     private var prepared = false
     private var isPlaying = false
@@ -195,6 +219,35 @@ class MainActivity : Activity() {
     private var userDragging = false
     private var transcribers: List<VideoTranscriber> = emptyList()
     private var videoThread: Thread? = null
+
+    /** 视频文件：B 站下载下来的。 */
+    private var videoFile: File? = null
+
+    /** 视频的信息：标题、时长。 */
+    private var videoInfo: BilibiliVideo.Video? = null
+
+    /** 要播的视频链接。随时能换。 */
+    private var videoLink = BilibiliVideo.DEFAULT_LINK
+
+    /** 正在下载。 */
+    @Volatile
+    private var downloading = false
+
+    /** 下载线程。 */
+    private var downloadThread: Thread? = null
+
+    /** 这个视频多大。 */
+    private var videoSize = 0L
+
+    /** 正在边下边播的视频文件名：还没下完，播放器走本机服务器。 */
+    private var streamingName: String? = null
+
+    /** 分享过来的视频：解析完直接开始下、开始播。 */
+    @Volatile
+    private var autoStart = false
+
+    /** 查到的播放地址：省得再查一遍。 */
+    private var videoStream: BilibiliVideo.Stream? = null
 
     /** 这一轮云端转写器；联网时才起。 */
     private var cloudTranscriber: VideoTranscriber? = null
@@ -248,12 +301,20 @@ class MainActivity : Activity() {
 
         rootLayout = findViewById(R.id.root)
         videoView = findViewById(R.id.video_view)
+        videoBox = findViewById(R.id.video_box)
+        videoPanel = findViewById(R.id.video_panel)
+        videoTitle = findViewById(R.id.video_title)
+        videoStatus = findViewById(R.id.video_status)
+        videoBadge = findViewById(R.id.video_badge)
+        videoBar = findViewById(R.id.video_bar)
+        videoBarText = findViewById(R.id.video_bar_text)
         seekBar = findViewById(R.id.video_seek)
         statusPanel = findViewById(R.id.status_panel)
         box = findViewById(R.id.transcript)
         modelNameView = findViewById(R.id.model_name)
         synthBox = findViewById(R.id.synth_result)
         noteWeb = findViewById(R.id.note_web)
+        noteCurve = findViewById(R.id.note_curve)
         noteHeader = findViewById(R.id.note_header)
         micBar = findViewById(R.id.mic_bar)
         micButton = findViewById(R.id.mic_button)
@@ -283,7 +344,7 @@ class MainActivity : Activity() {
         synthBox.movementMethod = ScrollingMovementMethod()
         // 图片服务器：截下来的板书存在这里，笔记里写个地址就能显示
         val imageDir = ImageServer.defaultDir(this)
-        imageServer = ImageServer(imageDir)
+        imageServer = ImageServer(imageDir, videoDir())
         imageServer.start()
         // 取图先看本机文件，不用绕网络
         ImageLoader.useDir(imageDir)
@@ -307,6 +368,8 @@ class MainActivity : Activity() {
             ocr = { subtitleService.ocrRefs },
             onNote = { markdown -> mainHandler.post { renderNote(markdown) } },
             onStatus = { status -> mainHandler.post { setNoteStatus(status) } },
+            timeline = timeline,
+            onDensity = { density -> mainHandler.post { noteCurve.setDensity(density) } },
         )
         // 一开 app 先摆一份全格式示例，用来检验各种排版
         val sample = loadSampleNote()
@@ -319,9 +382,11 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(autoOcrTask, AUTO_OCR_INTERVAL_MS)
         subtitleService.start()
 
-        rootLayout.videoView = videoView
+        rootLayout.videoView = videoBox
         rootLayout.fillView = findViewById(R.id.transcript_area)
         setupVideo()
+        // 冷启动就是从分享过来的：这里接住
+        handleSharedText(intent)
         excludeMicBarFromGestures()
         micButton.setOnTouchListener { _, event -> onMicButtonTouch(event) }
         // 截帧 OCR：抓当前这一帧，离线识别板书
@@ -365,6 +430,13 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    /** 应用已经在前台时又收到一次分享：走这里。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSharedText(intent)
+    }
+
     override fun onDestroy() {
         if (held) {
             onRelease()
@@ -379,13 +451,16 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(autoOcrTask)
         subtitleService.stop()
         try {
-            player.release()
+            player.setSurface(null)
         } catch (_: Throwable) {
         }
         try {
-            videoSource?.close()
+            player.release()
         } catch (_: Throwable) {
         }
+        downloadThread = null
+        VideoLoader.removeProgressWatcher(progressWatcher)
+        if (VideoLoader.callback === loaderCallback) VideoLoader.callback = null
         // 等用引擎的线程都退出后再释放模型；放到后台线程，别卡主线程
         (cloudEngine as? CloudAsrEngine)?.onSegment = null
         val engines = offlineEngines.filterNotNull() + listOfNotNull(cloudEngine)
@@ -573,6 +648,14 @@ class MainActivity : Activity() {
                         .map { it.text }
                         .filter { it.length >= 2 }
                         .take(SCENE_REF_LIMIT)
+                    // 板书和画面上的字也记一笔：笔记里若写了它们，能对上时间
+                    val stampMs = playbackMs
+                    for (line in result.lines) {
+                        timeline.recordOcr(line.text, stampMs, line.board)
+                    }
+                    for (url in imageUrls) {
+                        timeline.recordImage(url, stampMs)
+                    }
                     subtitleService.setOcrRefs(
                         OcrRefs(board, scene, SystemClock.uptimeMillis(), imageUrls, imageNotes)
                     )
@@ -647,19 +730,15 @@ class MainActivity : Activity() {
 
     // ---------- 视频 ----------
 
+    /**
+     * 播放器搭好，视频从 B 站来。
+     *
+     * 应用包里不再带视频：这里只放一个链接，
+     * 点了才去下载，下载好了才接上播放器。
+     */
     private fun setupVideo() {
-        val source = try {
-            assets.openFd(VIDEO_ASSET)
-        } catch (t: Throwable) {
-            Log.e(TAG, "打不开视频资源：" + t.message)
-            toast("视频资源不存在")
-            null
-        }
-        videoSource = source
-        if (source != null) {
-            rootLayout.videoAspect = readVideoAspect(source)
-        }
-
+        // 先按常见的比例顶着：真视频下好了再按它自己的比例改
+        rootLayout.videoAspect = DEFAULT_ASPECT
         player = MediaPlayer()
         player.setOnPreparedListener { onPlayerPrepared(it) }
         player.setOnCompletionListener { onPlaybackCompleted() }
@@ -667,37 +746,437 @@ class MainActivity : Activity() {
             Log.w(TAG, "MediaPlayer 错误 what=" + what + " extra=" + extra)
             true
         }
-        if (source != null) {
-            try {
-                player.setDataSource(source.fileDescriptor, source.startOffset, source.length)
-            } catch (t: Throwable) {
-                Log.e(TAG, "视频打开失败：" + t.message)
-                toast("视频打开失败")
+        // 用 TextureView 而不是 SurfaceView：它就在这一层画面里，
+        // 上面的浮层（标题、进度条）才盖得住它，不会被它挡住。
+        videoView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                try {
+                    player.setSurface(Surface(surface))
+                } catch (t: Throwable) {
+                    // 页面已经收走了，播放器可能放掉了
+                    Log.w(TAG, "接播放器失败：" + t.message)
+                    return
+                }
+                preparePlayer()
+            }
+
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
+
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                try {
+                    player.setSurface(null)
+                } catch (_: Throwable) {
+                }
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+        }
+        videoView.setOnClickListener { onVideoTapped() }
+        videoPanel.setOnClickListener { onVideoTapped() }
+        seekBar.setOnSeekBarChangeListener(seekListener)
+        // 要播哪个视频：上次选的记着
+        videoLink = prefs().getString(KEY_VIDEO_LINK, BilibiliVideo.DEFAULT_LINK)
+            ?: BilibiliVideo.DEFAULT_LINK
+        videoBadge.text = shortLink(videoLink)
+        videoBadge.setOnClickListener { openLinkInBrowser() }
+        videoBadge.setOnLongClickListener { askForLink(); true }
+        // 下载那边有事时通知这边
+        VideoLoader.callback = loaderCallback
+        VideoLoader.addProgressWatcher(progressWatcher)
+        // 之前下的还在下吗？页面被系统重建过就接着来
+        val loading = VideoLoader.currentName()
+        if (loading != null) {
+            streamingName = loading
+            val info = VideoLoader.video
+            if (info != null) {
+                videoInfo = info
+                videoTitle.text = info.title
+            }
+            showPanel("正在下载…")
+            preparePlayer()
+            return
+        }
+        // 缓存里有的直接用；没有就先查一下这个视频
+        val cached = cachedVideo()
+        if (cached != null) {
+            onVideoReady(cached)
+        } else {
+            showPanel("正在查视频信息…")
+            Thread { resolveVideo() }.apply {
+                isDaemon = true
+                name = "video-resolve"
+                start()
             }
         }
-        videoView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                player.setDisplay(holder)
-                if (!prepareStarted && source != null) {
-                    prepareStarted = true
-                    player.prepareAsync()
-                }
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                player.setDisplay(null)
-            }
-        })
-        videoView.setOnClickListener { togglePlayback() }
-        seekBar.setOnSeekBarChangeListener(seekListener)
     }
 
-    private fun readVideoAspect(source: AssetFileDescriptor): Float {
+    /** 点视频：没下过就下，下着就能播。 */
+    private fun onVideoTapped() {
+        if (prepared) {
+            togglePlayback()
+            return
+        }
+        if (videoFile != null) {
+            preparePlayer()
+            return
+        }
+        if (downloading) {
+            // 正在下：准备好了就播
+            pendingPlay = true
+            showPanel("正在下载，好了就播")
+            return
+        }
+        startDownload()
+    }
+
+    /**
+     * 接住别的应用分享过来的文字：从里面挑出 B 站链接。
+     *
+     * B 站的分享菜单里选「锚点笔记」就会走到这里。
+     */
+    private fun handleSharedText(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        val link = BilibiliVideo.linkOf(text)
+        if (link.isEmpty()) {
+            toast("分享里没找到链接")
+            return
+        }
+        if (link.contains("b23.tv", true) || BilibiliVideo.bvidOf(link).isEmpty()) {
+            // 短链：先跟一次跳转拿到真的地址
+            showPanel("正在打开分享的链接…")
+            Thread {
+                val real = BilibiliVideo.resolveShortLink(link)
+                mainHandler.post {
+                    if (isDestroyed) return@post
+                    applySharedLink(if (real.isEmpty()) link else real)
+                }
+            }.apply {
+                isDaemon = true
+                name = "share-resolve"
+                start()
+            }
+            return
+        }
+        applySharedLink(link)
+    }
+
+    /** 用分享来的链接换视频，然后直接开始下、直接开始播。 */
+    private fun applySharedLink(link: String) {
+        if (link.isEmpty() || isDestroyed) return
+        videoLink = link
+        prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+        videoBadge.text = shortLink(videoLink)
+        toast("已接住分享的链接")
+        autoStart = true
+        restartVideo()
+    }
+
+    /** 查视频信息：标题、时长、多大。 */
+    private fun resolveVideo() {
+        val link = videoLink
+        val video = BilibiliVideo.resolve(link)
+        // 查的工夫里链接可能已经换了：这个结果不要了
+        if (link != videoLink) return
+        if (video == null) {
+            mainHandler.post {
+                if (link != videoLink) return@post
+                showPanel("这个链接认不出来，或者网络不通", error = true)
+            }
+            return
+        }
+        mainHandler.post {
+            if (link != videoLink) return@post
+            videoInfo = video
+            videoTitle.text = video.title
+            if (autoStart) {
+                // 分享过来的：直接开始下、直接开始播
+                autoStart = false
+                startDownload()
+                return@post
+            }
+            showPanel("点视频下载并播放（" + formatClock(video.durationSec) + "）")
+        }
+        val stream = BilibiliVideo.stream(video)
+        mainHandler.post {
+            if (link != videoLink) return@post
+            videoStream = stream
+            videoSize = stream?.sizeBytes ?: 0L
+            if (autoStart) return@post
+            val size = if (videoSize > 0L) "，" + formatSize(videoSize) else ""
+            showPanel("点视频下载并播放（" + formatClock(video.durationSec) + size + "）")
+        }
+    }
+
+    /**
+     * 下载：拿到地址，存到本地。
+     *
+     * 下着就能播：文件刚摆出来就让播放器接上本机服务器，
+     * 服务器那边下多少给多少，播放那边就播多少。
+     */
+    private fun startDownload() {
+        if (downloading) return
+        downloading = true
+        showPanel("正在准备…")
+        val link = videoLink
+        val thread = Thread {
+            val video = videoInfo ?: BilibiliVideo.resolve(link)
+            if (video == null) {
+                mainHandler.post {
+                    downloading = false
+                    showPanel("查不到这个视频，检查一下链接", error = true)
+                }
+                return@Thread
+            }
+            val stream = videoStream ?: BilibiliVideo.stream(video)
+            if (link != videoLink) return@Thread
+            if (stream == null) {
+                mainHandler.post {
+                    downloading = false
+                    showPanel("拿不到播放地址，过一会儿再试", error = true)
+                }
+                return@Thread
+            }
+            val ok = VideoLoader.start(video, stream, videoDir())
+            mainHandler.post {
+                downloading = false
+                if (!ok) {
+                    showPanel("这个链接不是 B 站视频，换一个试试", error = true)
+                    return@post
+                }
+                videoInfo = video
+                videoSize = stream.sizeBytes
+                streamingName = VideoLoader.name
+                showPanel("开始下载…")
+                // 用户点了就是要看：接上播放器，放好了自己开播
+                pendingPlay = true
+                // 不等下完：立刻接上播放器
+                preparePlayer()
+            }
+        }.apply {
+            isDaemon = true
+            name = "video-download"
+        }
+        downloadThread = thread
+        thread.start()
+    }
+
+    /** 下载进度：下载那边在后台线程报过来，这里切回主线程再显示。 */
+    private val progressWatcher: (Long, Long) -> Unit = { done, total ->
+        mainHandler.post {
+            if (isDestroyed) return@post
+            val text = if (total <= 0L) {
+                "已下载 " + formatSize(done)
+            } else {
+                val percent = (done * 100 / total).toInt()
+                "下载中 " + percent + "%（" + formatSize(done) + " / " + formatSize(total) + "）"
+            }
+            if (isPlaying) {
+                // 已经在播了：进度压到底部那一条，别挡住画面
+                showBar(text)
+            } else {
+                showPanel(text)
+            }
+        }
+    }
+
+    /** 下载那边告诉这边的：下完了、下失败了。 */
+    private val loaderCallback = object : VideoLoader.Callback {
+        override fun onProgress(done: Long, total: Long) {
+            // 进度由 watcher 管
+        }
+
+        override fun onReady(file: File) {
+            mainHandler.post {
+                if (isDestroyed) return@post
+                onVideoReady(file)
+            }
+        }
+
+        override fun onFailed(message: String) {
+            mainHandler.post {
+                if (isDestroyed) return@post
+                streamingName = null
+                showPanel(message, error = true)
+            }
+        }
+    }
+
+    /** 视频好了：比例按真的改，面板收起来。 */
+    private fun onVideoReady(file: File) {
+        videoFile = file
+        videoPanel.visibility = View.GONE
+        videoBar.visibility = View.GONE
+        // 下完了才知道真实的比例，这时再改
+        rootLayout.videoAspect = readVideoAspect(file)
+        rootLayout.requestLayout()
+        if (!prepareStarted) preparePlayer()
+    }
+
+    /**
+     * 播放器准备。
+     *
+     * 有下好的文件就读文件；还在下就走本机服务器，
+     * 服务器下多少给多少，播放器收到多少播多少。
+     */
+    private fun preparePlayer() {
+        if (prepareStarted) return
+        val file = videoFile
+        val name = streamingName
+        if (file == null && name == null) return
+        prepareStarted = true
+        try {
+            if (file != null && file.exists() && file.length() > 0L) {
+                player.setDataSource(file.absolutePath)
+            } else {
+                // 边下边播：走本机小服务器
+                player.setDataSource(imageServer.videoUrlOf(name!!))
+            }
+            player.prepareAsync()
+        } catch (t: Throwable) {
+            Log.e(TAG, "视频打开失败：" + t.message)
+            toast("视频打开失败")
+        }
+    }
+
+    /**
+     * 转写用的视频源。
+     *
+     * 下完了就读本地文件（seek 快）；还在下就走本机服务器，边下边读。
+     */
+    private fun videoSourceForTranscription(): VideoSource {
+        val file = videoFile
+        if (file != null && file.exists() && file.length() > 0L) {
+            return VideoSource(this, file, null)
+        }
+        val name = streamingName
+        if (name != null) {
+            return VideoSource(this, null, null, imageServer.videoUrlOf(name)) {
+                VideoLoader.isGrowing()
+            }
+        }
+        return VideoSource(this, file, null)
+    }
+
+    /** 视频那一块上盖着的那层：标题和状态。 */
+    private fun showPanel(text: String, error: Boolean = false) {
+        videoStatus.text = text
+        videoStatus.setTextColor(if (error) Color.parseColor("#D32F2F") else Color.parseColor("#5F6368"))
+        videoPanel.visibility = View.VISIBLE
+        videoBar.visibility = View.GONE
+    }
+
+    /** 播放时贴在底部的那一条：下载进度，不挡画面。 */
+    private fun showBar(text: String) {
+        videoBarText.text = text
+        videoBar.visibility = View.VISIBLE
+        videoPanel.visibility = View.GONE
+    }
+
+    /** 缓存里下过的视频：下过就不用再下。 */
+    private fun cachedVideo(): File? {
+        val name = cacheName(videoLink)
+        if (name.isEmpty()) return null
+        val file = File(videoDir(), name)
+        return if (file.exists() && file.length() > 0L) file else null
+    }
+
+    /** 缓存文件的名字：按视频和清晰度分。 */
+    private fun cacheName(link: String): String = BilibiliVideo.cacheNameOf(link)
+
+    /** 视频存在哪儿。 */
+    private fun videoDir(): File = File(filesDir, "videos")
+
+    /** 链接写成什么样：只留 BV 号那一段。 */
+    private fun shortLink(link: String): String {
+        val bvid = BilibiliVideo.bvidOf(link)
+        return if (bvid.isEmpty()) link else "bilibili.com/video/" + bvid
+    }
+
+    /** 在浏览器里打开这个视频。 */
+    private fun openLinkInBrowser() {
+        val link = videoLink
+        if (!link.startsWith("http")) {
+            askForLink()
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+        } catch (t: Throwable) {
+            toast("打不开浏览器")
+        }
+    }
+
+    /** 换一个视频。 */
+    private fun askForLink() {
+        val input = EditText(this)
+        input.setText(videoLink)
+        input.setSingleLine(true)
+        AlertDialog.Builder(this)
+            .setTitle("换一个视频")
+            .setMessage("贴 B 站的视频链接或者 BV 号")
+            .setView(input)
+            .setPositiveButton("换") { _, _ ->
+                val link = input.text.toString().trim()
+                if (link.isEmpty()) return@setPositiveButton
+                videoLink = link
+                prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+                restartVideo()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 换视频了：重新查、重新下。 */
+    private fun restartVideo() {
+        // 上一个视频要是还在下，先停掉
+        VideoLoader.stop()
+        videoFile = null
+        videoInfo = null
+        videoStream = null
+        videoSize = 0L
+        streamingName = null
+        prepared = false
+        prepareStarted = false
+        completed = false
+        pendingPlay = false
+        try {
+            player.reset()
+        } catch (_: Throwable) {
+        }
+        videoTitle.text = ""
+        videoBadge.text = shortLink(videoLink)
+        showPanel("正在查视频信息…")
+        Thread { resolveVideo() }.apply {
+            isDaemon = true
+            name = "video-resolve"
+            start()
+        }
+    }
+
+    /** 设置：记住换成哪个视频了。 */
+    private fun prefs(): SharedPreferences = getSharedPreferences("anchor_notes", MODE_PRIVATE)
+
+    /** 时长写成几分几秒。 */
+    private fun formatClock(sec: Int): String {
+        val m = sec / 60
+        val s = sec % 60
+        return "$m 分 $s 秒"
+    }
+
+    /** 大小写成多少 MB。 */
+    private fun formatSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val mb = bytes / (1024 * 1024)
+        return if (mb >= 1L) "$mb MB" else "${bytes / 1024} KB"
+    }
+
+    private fun readVideoAspect(file: File): Float {
         return try {
             val retriever = MediaMetadataRetriever()
-            retriever.setDataSource(source.fileDescriptor, source.startOffset, source.length)
+            retriever.setDataSource(file.absolutePath)
             val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                 ?.toIntOrNull() ?: 0
             val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
@@ -718,7 +1197,13 @@ class MainActivity : Activity() {
     private fun onPlayerPrepared(mp: MediaPlayer) {
         prepared = true
         durationMs = mp.duration.coerceAtLeast(0)
+        if (durationMs <= 0 && videoInfo != null) {
+            // 边下边播时播放器读不到总时长：用查到的那个
+            durationMs = videoInfo!!.durationSec * 1000
+        }
         seekBar.max = durationMs
+        // 曲线的横轴范围：视频有多长
+        noteCurve.setDuration(durationMs.toLong())
         if (pendingPlay) {
             startPlayback()
         } else {
@@ -743,12 +1228,13 @@ class MainActivity : Activity() {
 
     private fun startPlayback() {
         pendingPlay = false
-        if (videoSource == null) {
-            toast("视频资源不存在")
+        if (videoFile == null && streamingName == null) {
+            toast("视频还没开始下载，点视频先下载")
             return
         }
         if (!loadFinished) {
             toast("模型加载中…")
+            pendingPlay = true // 模型好了再播
             return
         }
         if (!prepared) {
@@ -788,6 +1274,7 @@ class MainActivity : Activity() {
     private fun seekTo(ms: Int) {
         if (!prepared) return
         playbackMs = ms.toLong()
+        noteCurve.setPosition(playbackMs)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             player.seekTo(ms.toLong(), MediaPlayer.SEEK_CLOSEST)
         } else {
@@ -801,6 +1288,8 @@ class MainActivity : Activity() {
             if (!isPlaying) return
             val position = player.currentPosition.toLong()
             playbackMs = position
+            // 曲线上的当前位置跟着走
+            noteCurve.setPosition(position)
             if (!userDragging) {
                 seekBar.progress = position.toInt()
             }
@@ -837,17 +1326,18 @@ class MainActivity : Activity() {
         val round = ++roundId
         pathTexts.reset()
         clearText()
+        // 第一轮：时间线从这次开始的地方记起
+        if (timeline.isEmpty) timeline.reset(startMs)
         val engines = captureEngines()
         if (engines.isEmpty()) {
             toast("模型加载中…")
             return
         }
-        val source = try {
-            assets.openFd(VIDEO_ASSET)
-        } catch (t: Throwable) {
-            Log.e(TAG, "打不开视频资源：" + t.message)
-            null
-        } ?: return
+        val source = videoSourceForTranscription().open()
+        if (!source.ok) {
+            Log.e(TAG, "视频还没下好，转写不了")
+            return
+        }
         cloudActive = engines.size > paths.size
         val fanout = EngineFanout(
             engines,
@@ -911,12 +1401,11 @@ class MainActivity : Activity() {
     /** 中途联网：从当前播放位置起，单独起一路云端语音识别。 */
     private fun startCloudTranscription(round: Int, startMs: Long) {
         val cloud = cloudEngine ?: return
-        val source = try {
-            assets.openFd(VIDEO_ASSET)
-        } catch (t: Throwable) {
-            Log.e(TAG, "打不开视频资源：" + t.message)
-            null
-        } ?: return
+        val source = videoSourceForTranscription().open()
+        if (!source.ok) {
+            Log.e(TAG, "视频还没下好，云端转写不了")
+            return
+        }
         val transcriber = VideoTranscriber(
             source,
             cloud,
@@ -985,6 +1474,8 @@ class MainActivity : Activity() {
                 applyText(synthBox, latest.plain)
                 // 笔记从逐字稿里取料：留一份最新的给它
                 latestPlain = latest.plain
+                // 记一笔「写到多少字、播到多少毫秒」：字的位置就能换算成时间
+                timeline.recordTranscript(latestPlain.toString(), playbackMs)
             }
         }
     }
@@ -1191,6 +1682,8 @@ class MainActivity : Activity() {
             if (url.isEmpty()) {
                 toast("存图失败")
             } else {
+                // 截图：记下截它的那一刻
+                timeline.recordImage(url, playbackMs)
                 noteTask.append("\n\n![截取的画面](" + url + ")\n")
                 toast("已放进笔记")
             }
@@ -1601,6 +2094,8 @@ class MainActivity : Activity() {
         Log.i(TAG, "识别模型就绪：离线 " + ready + " 路" + cloud)
         updateLabels()
         updateButtonAppearance()
+        // 之前等着播的，现在能播了
+        if (pendingPlay) startPlayback()
     }
 
     /** 术语表：按读音给优化提供候选词；读好之后优化线程才开始发请求。 */

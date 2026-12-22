@@ -30,7 +30,7 @@ class EightPathAsrTest {
             { path, text -> texts[path] = text },
         )
         val transcriber = VideoTranscriber(
-            source = assets.openFd(VIDEO_ASSET),
+            source = VideoSource(InstrumentationRegistry.getInstrumentation().context, null, VIDEO_ASSET).open(),
             engine = FanoutEngine(fanout),
             startUs = START_US,
             playbackMs = { SystemClock.uptimeMillis() - started },
