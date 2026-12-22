@@ -15,30 +15,38 @@ object WebPage {
     private const val STYLE =
         "* { box-sizing: border-box; }\n" +
         "html, body { margin: 0; padding: 0; }\n" +
-        "body { padding: 10px 12px 24px; font-size: 15px; line-height: 1.6;" +
-        " color: #212121; background: #ffffff; -webkit-text-size-adjust: 100%; }\n" +
-        "h1 { font-size: 1.4em; margin: .6em 0 .3em; padding-bottom: 4px; border-bottom: 2px solid #e3e6e8; }\n" +
-        "h2 { font-size: 1.22em; margin: .9em 0 .3em; padding-bottom: 3px; border-bottom: 1px solid #e3e6e8; }\n" +
-        "h3 { font-size: 1.1em; margin: .8em 0 .25em; }\n" +
-        "h4, h5 { font-size: 1em; margin: .7em 0 .2em; }\n" +
-        "p { margin: .45em 0; }\n" +
-        "ul, ol { margin: .4em 0; padding-left: 1.5em; }\n" +
-        "li { margin: .28em 0; }\n" +
-        "table { border-collapse: collapse; width: 100%; margin: .6em 0; font-size: .92em; table-layout: fixed; }\n" +
-        "th, td { border: 1px solid #b9c0c7; padding: 6px 8px; text-align: left;" +
-        " vertical-align: top; word-break: break-word; }\n" +
-        "th { background: #edf0f3; font-weight: 600; }\n" +
-        "tbody tr:nth-child(even) td { background: #f7f8fa; }\n" +
-        "code { background: #f2f3f5; padding: 1px 4px; border-radius: 3px;" +
-        " font-family: monospace; font-size: .92em; }\n" +
-        "pre { background: #f2f3f5; padding: 10px; border-radius: 4px; overflow-x: auto; }\n" +
+        // 正文：衬线字体、宽行距、两端对齐，像论文正文
+        "body { padding: 14px 18px 30px; font-family: Georgia, \"Times New Roman\"," +
+        " \"Songti SC\", \"Noto Serif CJK SC\", serif; font-size: 16px; line-height: 1.75;" +
+        " color: #1a1a1a; background: #ffffff; -webkit-text-size-adjust: 100%; }\n" +
+        // 标题：一级居中，二级带细线，像论文的章节层级
+        "h1 { font-size: 1.32em; text-align: center; margin: .35em 0 .7em; font-weight: 700; letter-spacing: .02em; }\n" +
+        "h2 { font-size: 1.14em; margin: 1.25em 0 .45em; padding-bottom: .16em;" +
+        " border-bottom: 1px solid #c9ced4; font-weight: 700; }\n" +
+        "h3 { font-size: 1.02em; margin: .95em 0 .3em; font-weight: 700; }\n" +
+        "h4, h5 { font-size: 1em; margin: .8em 0 .25em; font-weight: 700; }\n" +
+        "p { margin: .6em 0; text-align: justify; }\n" +
+        "ul, ol { margin: .5em 0; padding-left: 1.6em; }\n" +
+        "li { margin: .32em 0; }\n" +
+        // 表格：三线表（期刊标准样式），列宽按内容自适应
+        // 不给表格设宽度上限：列宽按内容定死，宽了让外层横向滑，而不是把列压扁换行
+        ".tw { overflow-x: auto; margin: 1.1em 0; -webkit-overflow-scrolling: touch; }\n" +
+        ".tw table { border-collapse: collapse; width: max-content; margin: 0;" +
+        " font-size: .9em; table-layout: auto;" +
+        " border-top: 1.5px solid #1f2328; border-bottom: 1.5px solid #1f2328; }\n" +
+        ".tw th, .tw td { padding: 7px 14px; text-align: left; vertical-align: top;" +
+        " word-break: normal; overflow-wrap: break-word; max-width: 24em; }\n" +
+        ".tw thead th { border-bottom: 1px solid #6b7280; font-weight: 700; color: #111; text-align: center; }\n" +
+        ".tw tbody tr:last-child td { border-bottom: none; }\n" +
+        "code { background: #f4f4f5; padding: 1px 4px;" +
+        " font-family: \"SFMono-Regular\", Consolas, \"Liberation Mono\", monospace; font-size: .88em; }\n" +
+        "pre { background: #fafafa; border: 1px solid #e4e4e7; padding: 10px 12px; overflow-x: auto; line-height: 1.5; }\n" +
         "pre code { background: none; padding: 0; }\n" +
-        "blockquote { margin: .6em 0; padding: 2px 12px; border-left: 3px solid #9aa0a6; color: #5f6368; }\n" +
-        "hr { border: none; border-top: 1px solid #d0d4d8; margin: 1em 0; }\n" +
-        "a { color: #1a73e8; text-decoration: none; }\n" +
-        "img { width: 60%; max-width: 100%; display: block; margin: .5em auto;" +
-        " border-radius: 4px; border: 1px solid #e0e0e0; }\n" +
-        ".ts { color: #b3b3b3; font-size: .8em; margin-left: .4em; font-weight: normal; }\n"
+        "blockquote { margin: .9em 0; padding: .1em 0 .1em 1.4em; border-left: 2px solid #9aa0a6; color: #4b5563; }\n" +
+        "hr { border: none; border-top: 1px solid #c9ced4; margin: 1.5em 0; }\n" +
+        "a { color: #1a4d8f; text-decoration: underline; text-underline-offset: 2px; }\n" +
+        "img { width: 60%; max-width: 100%; display: block; margin: .9em auto; border: 1px solid #e4e4e7; }\n" +
+        ".ts { color: #b3b3b3; font-size: .78em; margin-left: .4em; font-weight: normal; }\n"
 
     /** OCR 页的样式：按坐标绝对定位。 */
     private const val OCR_STYLE =

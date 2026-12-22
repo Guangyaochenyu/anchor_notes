@@ -28,7 +28,7 @@ class HtmlTest {
         assertTrue("要有 img：" + html, html.contains("<img"))
         assertTrue("要点能放大：" + html, html.contains("zoom?u="))
         assertTrue("图片要占六成宽：" + html, html.contains("width:60%"))
-        assertTrue("图片要居中：" + html, html.contains("margin:.5em auto"))
+        assertTrue("图片要居中：" + html, html.contains("margin:.9em auto"))
     }
 
     @Test

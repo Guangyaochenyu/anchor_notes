@@ -35,6 +35,16 @@ class NoteTest {
     }
 
     @Test
+    fun 表格外面套一层好横向滑() {
+        val out = HtmlRender.html(
+            "| 规律 | 内容 | 方法论 |\n|:---|:---:|---:|\n| 对立统一规律 | 又称矛盾规律 | 矛盾分析法 |",
+        )
+        assertTrue("表格要套一层：" + out, out.contains("<div class=\"tw\">"))
+        assertTrue("要收尾：" + out, out.contains("</table></div>"))
+        assertTrue("表头要保留：" + out, out.contains("<th"))
+    }
+
+    @Test
     fun 空文本不炸() {
         assertEquals("", HtmlRender.html("   "))
     }

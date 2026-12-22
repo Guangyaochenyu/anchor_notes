@@ -22,8 +22,17 @@ object HtmlRender {
         val parser = Parser.builder().extensions(extensions).build()
         val document = parser.parse(markdown)
         val renderer = HtmlRenderer.builder().extensions(extensions).build()
-        return linkImages(renderer.render(document))
+        return wrapTables(linkImages(renderer.render(document)))
     }
+
+    /**
+     * 表格：外面套一层，表太宽时可以横向滑。
+     *
+     * 列宽交给网页自己排：窄表格按内容收紧，宽表格才会撑开。
+     */
+    private fun wrapTables(body: String): String = body
+        .replace("<table>", "<div class=\"tw\"><table>")
+        .replace("</table>", "</table></div>")
 
     /**
      * 图片：定好宽居中排，外面套一层链接。
@@ -40,7 +49,7 @@ object HtmlRender {
             val zoom = "zoom?u=" + java.net.URLEncoder.encode(url, "UTF-8")
             "<a href=\"" + zoom + "\">" +
                 "<img src=\"" + LocalImages.internal(url) + "\" alt=\"" + alt + "\" " +
-                "style=\"width:60%;max-width:100%;display:block;margin:.5em auto;\" /></a>"
+                "style=\"width:60%;max-width:100%;display:block;margin:.9em auto;border:1px solid #e4e4e7;\" /></a>"
         }
     }
 }
