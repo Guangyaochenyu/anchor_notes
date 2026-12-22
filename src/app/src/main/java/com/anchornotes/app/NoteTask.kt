@@ -54,15 +54,26 @@ class NoteTask(
     }
 
     /**
-     * 初始内容：比如用来试渲染的示例文件。
+     * 清空：换了一节课，从头来。
      *
-     * 放在最前面当已有笔记，之后的增量更新会把它一起带上去。
+     * 旧笔记跟新视频对不上，留着只会把模型带偏。
      */
-    fun setInitial(markdown: String) {
-        if (markdown.isBlank()) return
-        this.markdown = markdown
-        // 示例文件不是课堂内容，不标时间
-        onNote(markdown)
+    fun clear() {
+        markdown = ""
+        resetProgress()
+        onNote("")
+    }
+
+    /**
+     * 重置进度：这一轮转写是从头开始的。
+     *
+     * 已经吃进笔记的逐字稿长度要归零，不然新文本比旧的短，
+     * 增量更新会以为「没有新内容」，笔记就再也不更新了。
+     */
+    fun resetProgress() {
+        notedUpTo = 0
+        lastStamp = 0L
+        lastAt = 0L
     }
 
     /** 现在这份笔记。 */

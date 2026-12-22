@@ -163,6 +163,9 @@ class MainActivity : Activity() {
     /** 笔记页还没加载好时，先把要显示的内容存这儿。 */
     private var pendingNoteHtml: String? = null
 
+    /** 笔记页上现在摆的是排版示例（还没开始听课）。 */
+    private var noteShowsSample = false
+
     /** OCR 页还没加载好时，先把要显示的内容存这儿。 */
     private var pendingOcrHtml: String? = null
 
@@ -371,9 +374,13 @@ class MainActivity : Activity() {
             timeline = timeline,
             onDensity = { density -> mainHandler.post { noteCurve.setDensity(density) } },
         )
-        // 一开 app 先摆一份全格式示例，用来检验各种排版
+        // 一开 app 先摆一份全格式示例，用来检验各种排版。
+        // 只是显示用，不进笔记：它不是课堂内容，不能当成已有笔记送进模型。
         val sample = loadSampleNote()
-        if (sample.isNotBlank()) noteTask.setInitial(sample)
+        if (sample.isNotBlank()) {
+            renderNote(sample)
+            noteShowsSample = true
+        }
         // 点标题随时能再看一遍示例
         noteHeader.setOnClickListener { showSampleNote() }
         setNoteStatus("")
@@ -866,8 +873,7 @@ class MainActivity : Activity() {
     /** 用分享来的链接换视频，然后直接开始下、直接开始播。 */
     private fun applySharedLink(link: String) {
         if (link.isEmpty() || isDestroyed) return
-        videoLink = link
-        prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+        setVideoLink(link)
         videoBadge.text = shortLink(videoLink)
         toast("已接住分享的链接")
         autoStart = true
@@ -1121,8 +1127,7 @@ class MainActivity : Activity() {
             .setPositiveButton("换") { _, _ ->
                 val link = input.text.toString().trim()
                 if (link.isEmpty()) return@setPositiveButton
-                videoLink = link
-                prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+                setVideoLink(link)
                 restartVideo()
             }
             .setNegativeButton("取消", null)
@@ -1338,6 +1343,10 @@ class MainActivity : Activity() {
             Log.e(TAG, "视频还没下好，转写不了")
             return
         }
+        // 确认要开始转写了：排版示例让位给真正的笔记
+        dropSampleNote()
+        // 这一轮转写从头开始：已读位置要归零，不然笔记以为没有新内容
+        noteTask.resetProgress()
         cloudActive = engines.size > paths.size
         val fanout = EngineFanout(
             engines,
@@ -1789,6 +1798,29 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             toast("打不开这个链接")
         }
+    }
+
+    /**
+     * 撤掉排版示例。
+     *
+     * 示例只在没听课的时候摆着看排版；一旦开始转写，它就该让位给真正的笔记。
+     */
+    private fun dropSampleNote() {
+        if (!noteShowsSample) return
+        noteShowsSample = false
+        noteTask.clear()
+        setNoteStatus("课堂笔记 · 正在听…")
+    }
+
+    /**
+     * 换视频：链接变了就把旧笔记清掉，新的一节课跟旧的对不上。
+     */
+    private fun setVideoLink(link: String) {
+        if (link == videoLink) return
+        videoLink = link
+        prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+        noteTask.clear()
+        noteShowsSample = false
     }
 
     /**
