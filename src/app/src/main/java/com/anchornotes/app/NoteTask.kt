@@ -168,14 +168,12 @@ class NoteTask(
         for (line in text.lines()) {
             if (line.contains("![")) Log.i(TAG, "笔记里的图：" + line.trim().take(120))
         }
+        // 这一轮根本没提到图，就不用去翻图目录了
+        if (!text.contains("![")) return text
         val list = try {
             shots()
         } catch (t: Throwable) {
             emptyList<ImageServer.Shot>()
-        }
-        Log.i(TAG, "现成的图 " + list.size + " 张")
-        for (shot in list) {
-            Log.i(TAG, "  " + shot.name + " | " + shot.note)
         }
         if (list.isEmpty()) return text
         val fixed = NoteImages.fix(text, list)

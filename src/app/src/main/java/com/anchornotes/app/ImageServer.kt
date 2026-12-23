@@ -27,6 +27,9 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
         const val HOST = "127.0.0.1"
         const val PORT_FIRST = 8765
         const val PORT_LAST = 8785
+
+        /** 图片目录最多留多少张。 */
+        const val KEEP_PNG = 200
         private const val TAG = "AnchorNotes"
 
         /** 图片放在哪：应用私有目录，别的应用看不到。 */
@@ -129,6 +132,7 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
                     Log.w(TAG, "写图注失败：" + e.message)
                 }
             }
+            prune(KEEP_PNG)
             urlOf(name)
         } catch (e: IOException) {
             Log.w(TAG, "存图失败：" + e.message)
@@ -184,6 +188,25 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
 
     /** 图目录里的一张图。 */
     data class Shot(val name: String, val url: String, val note: String)
+
+    /**
+     * 图太多会占地方：只留最近这些张。
+     *
+     * 一节课截不了这么多，留够用的就行。
+     */
+    fun prune(keep: Int) {
+        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".png") } ?: return
+        if (files.size <= keep) return
+        val drop = files.sortedBy { it.lastModified() }.take(files.size - keep)
+        for (file in drop) {
+            try {
+                file.delete()
+                File(dir, file.name + ".txt").delete()
+            } catch (e: Throwable) {
+                Log.w(TAG, "删旧图失败：" + e.message)
+            }
+        }
+    }
 
     fun list(): List<String> {
         val files = dir.listFiles() ?: return emptyList()
