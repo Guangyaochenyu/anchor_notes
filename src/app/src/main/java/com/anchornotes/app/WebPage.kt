@@ -138,7 +138,8 @@ object WebPage {
             return { nodes: nodes, text: text };
         }
 
-        var CHUNK = 400;
+        // 一段一段地比：段短了错位影响小，算得也快
+        var CHUNK = 250;
 
         // 找出两段文字哪里不一样：一样的留着，不一样的标出来。
         function buildPlan(a, b) {
