@@ -25,7 +25,7 @@ object NoteImages {
         if (markdown.isBlank() || shots.isEmpty()) return markdown
         val names = HashSet<String>()
         for (shot in shots) names.add(shot.name)
-        return PATTERN.replace(markdown) { m ->
+        val out = PATTERN.replace(markdown) { m ->
             val alt = m.groupValues[1].trim()
             val url = m.groupValues[2].trim()
             // 地址指的是现成的图，就别动它
@@ -43,10 +43,16 @@ object NoteImages {
                     best = shot
                 }
             }
-            if (best == null || bestScore < MATCH_MIN) return@replace m.value
+            // 认不出来就整条删掉：留着就是个破图，还会一轮轮传下去
+            if (best == null || bestScore < MATCH_MIN) return@replace ""
             "![" + m.groupValues[1] + "](" + best.url + ")"
         }
+        // 删掉图片后可能剩下空条目，一并收拾干净
+        return out.lines().filterNot { EMPTY_ITEM.matches(it) }.joinToString("\n")
     }
+
+    /** 删掉图片后剩下的空壳条目。 */
+    private val EMPTY_ITEM = Regex("^\\s*[-*]\\s*$")
 
     /** 笔记里有几张图。 */
     fun count(markdown: String): Int = PATTERN.findAll(markdown).count()

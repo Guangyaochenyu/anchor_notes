@@ -88,7 +88,8 @@ internal object NoteProtocol {
             user.append("【图片】\n")
             for ((index, url) in ocr.images.withIndex()) {
                 val note = ocr.imageNotes.getOrNull(index)
-                val text = if (!note.isNullOrBlank()) note else "图"
+                // 图上没字可认的，给个编号：模型照抄整行就行，不用自己想
+                val text = if (!note.isNullOrBlank()) note else "图" + (index + 1)
                 // 直接给写好的样子：模型照抄比照着规则写靠谱得多
                 user.append("- 写成：![").append(text).append("](").append(url).append(")\n")
             }

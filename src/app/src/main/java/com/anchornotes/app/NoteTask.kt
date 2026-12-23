@@ -173,6 +173,10 @@ class NoteTask(
         } catch (t: Throwable) {
             emptyList<ImageServer.Shot>()
         }
+        Log.i(TAG, "现成的图 " + list.size + " 张")
+        for (shot in list) {
+            Log.i(TAG, "  " + shot.name + " | " + shot.note)
+        }
         if (list.isEmpty()) return text
         val fixed = NoteImages.fix(text, list)
         if (fixed != text) {
