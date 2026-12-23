@@ -22,6 +22,13 @@
 !/.tools/remote_drive.py
 !/.tools/remote_drive3.py
 !/.tools/askpass.sh
+# ARM 测试机：真机跑测试、ARM 主机上起 arm64 模拟器、镜像下载与抽帧
+!/.tools/arm_test.sh
+!/.tools/remote_arm_run.ps1
+!/.tools/remote_arm_suite.ps1
+!/.tools/setup_arm_emu.sh
+!/.tools/dl_arm64.sh
+!/.tools/extract_frames.py
 
 # 临时视频：与 src/app/src/main/assets/a.mp4 是同一个文件
 /b.mp4
