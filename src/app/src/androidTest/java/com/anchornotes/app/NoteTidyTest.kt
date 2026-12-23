@@ -20,6 +20,15 @@ class NoteTidyTest {
     }
 
     @Test
+    fun 空壳条目被去掉() {
+        val md = "- 老师讲 PN 结\n-\n* \n- 结的导通靠少子扩散"
+        val out = NoteTidy.strip(md)
+        assertFalse("空壳条目不该留着：" + out, out.trim().lines().any { it.trim() == "-" || it.trim() == "*" })
+        assertTrue(out, out.contains("PN 结"))
+        assertTrue(out, out.contains("少子扩散"))
+    }
+
+    @Test
     fun 真内容留着() {
         val md = "- 芯片标注的型号是 RV1106"
         assertTrue(NoteTidy.strip(md).contains("RV1106"))

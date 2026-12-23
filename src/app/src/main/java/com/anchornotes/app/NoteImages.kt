@@ -22,17 +22,22 @@ object NoteImages {
      * @return 修好后的笔记；地址本来就是好的就不动
      */
     fun fix(markdown: String, shots: List<ImageServer.Shot>): String {
-        if (markdown.isBlank() || shots.isEmpty()) return markdown
+        if (markdown.isBlank()) return markdown
         val names = HashSet<String>()
         for (shot in shots) names.add(shot.name)
         val out = PATTERN.replace(markdown) { m ->
             val alt = m.groupValues[1].trim()
             val url = m.groupValues[2].trim()
+            // 地址和说明都是空的：一定是废图。浏览器会拿页面自己的地址去请求，只显示一块空白
+            if (url.isEmpty() && alt.isEmpty()) return@replace ""
+            // 没有清单可比对，别的先不动
+            if (shots.isEmpty()) return@replace m.value
             // 地址指的是现成的图，就别动它
             val name = fileNameOf(url)
             if (name != null && names.contains(name)) return@replace m.value
             // 地址坏了：按 alt 里的说明找回原来那张
-            if (alt.isBlank()) return@replace m.value
+            // alt 也是空的，就没什么可认的了：这条本来就是废图，直接删掉
+            if (alt.isBlank()) return@replace ""
             var best: ImageServer.Shot? = null
             var bestScore = 0.0
             for (shot in shots) {

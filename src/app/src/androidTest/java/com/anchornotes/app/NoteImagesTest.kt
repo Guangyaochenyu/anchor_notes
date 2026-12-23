@@ -73,6 +73,23 @@ class NoteImagesTest {
     }
 
     @Test
+    fun 空地址整条删掉() {
+        val md = "- 一点正文\n- ![]( )\n- 还有一点"
+        val fixed = NoteImages.fix(md, shots)
+        assertFalse("空地址不该留着：" + fixed, fixed.contains("![]("))
+        assertFalse("不该留下空条目：" + fixed, fixed.contains("- ]"))
+        assertTrue("正文要留着：" + fixed, fixed.contains("一点正文"))
+    }
+
+    @Test
+    fun 没有清单也不留空地址() {
+        val md = "![]( )\n正文"
+        val fixed = NoteImages.fix(md, emptyList())
+        assertFalse("空地址不该留着：" + fixed, fixed.contains("![]("))
+        assertTrue("正文要留着：" + fixed, fixed.contains("正文"))
+    }
+
+    @Test
     fun 数得清有几张图() {
         assertEquals(2, NoteImages.count("![a](x.png)\n![b](y.png)"))
     }

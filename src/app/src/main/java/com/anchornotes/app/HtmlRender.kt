@@ -42,9 +42,11 @@ object HtmlRender {
      * 这样点图片一定在应用里放大，不会跳到浏览器。
      */
     private fun linkImages(body: String): String {
-        val pattern = Regex("<img\\s+src=\\\"([^\\\"]+)\\\"\\s+alt=\\\"([^\\\"]*)\\\"[^>]*>")
+        val pattern = Regex("<img\\s+src=\\\"([^\\\"]*)\\\"\\s+alt=\\\"([^\\\"]*)\\\"[^>]*>")
         return pattern.replace(body) { match ->
             val url = match.groupValues[1]
+            // 空地址就是破图：浏览器会拿页面自己的地址去请求，只会显示一块空白
+            if (url.isBlank()) return@replace ""
             val alt = match.groupValues[2]
             val zoom = "zoom?u=" + java.net.URLEncoder.encode(url, "UTF-8")
             "<a href=\"" + zoom + "\">" +

@@ -15,6 +15,9 @@ object NoteTidy {
         "无法确认，保留",
     )
 
+    /** 空壳列表项：只剩一个符号，没有内容。 */
+    private val EMPTY_ITEM = Regex("^[-*+]\\s*$")
+
     /**
      * 把解释自己怎么处理的条目去掉。
      *
@@ -25,6 +28,8 @@ object NoteTidy {
         val kept = ArrayList<String>()
         for (line in markdown.lines()) {
             val trimmed = line.trim()
+            // 空壳条目：页面上就是个孤零零的圆点，没有内容就删掉
+            if (EMPTY_ITEM.matches(trimmed)) continue
             if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
                 val body = trimmed.substring(2)
                 if (META.any { body.contains(it) }) continue

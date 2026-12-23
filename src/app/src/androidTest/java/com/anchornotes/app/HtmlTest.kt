@@ -77,6 +77,12 @@ class HtmlTest {
     }
 
     @Test
+    fun 空地址的图不渲染() {
+        val html = HtmlRender.html("![]( )")
+        assertFalse("空地址不该渲染成破图：" + html, html.contains("<img"))
+    }
+
+    @Test
     fun 空文本不炸() {
         assertEquals("", HtmlRender.html("   "))
     }
