@@ -150,7 +150,7 @@ class NoteTask(
             onStatus("笔记没更新：" + call.failure)
             return
         }
-        markdown = fixImages(call.text)
+        markdown = fixImages(NoteTidy.strip(call.text))
         notedUpTo = text.length
         lastStamp = refs.stamp
         lastAt = SystemClock.uptimeMillis()
