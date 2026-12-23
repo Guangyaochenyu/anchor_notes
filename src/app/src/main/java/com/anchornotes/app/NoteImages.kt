@@ -32,16 +32,61 @@ object NoteImages {
             val name = fileNameOf(url)
             if (name != null && names.contains(name)) return@replace m.value
             // 地址坏了：按 alt 里的说明找回原来那张
-            val hit = shots.firstOrNull {
-                it.note.isNotBlank() && alt.isNotBlank() && alt.contains(it.note.trim())
+            if (alt.isBlank()) return@replace m.value
+            var best: ImageServer.Shot? = null
+            var bestScore = 0.0
+            for (shot in shots) {
+                if (shot.note.isBlank()) continue
+                val score = alike(alt, shot.note.trim())
+                if (score > bestScore) {
+                    bestScore = score
+                    best = shot
+                }
             }
-            if (hit == null) return@replace m.value
-            "![" + m.groupValues[1] + "](" + hit.url + ")"
+            if (best == null || bestScore < MATCH_MIN) return@replace m.value
+            "![" + m.groupValues[1] + "](" + best.url + ")"
         }
     }
 
     /** 笔记里有几张图。 */
     fun count(markdown: String): Int = PATTERN.findAll(markdown).count()
+
+    /** 像到这个程度才认：短串里七成的字对得上。 */
+    private const val MATCH_MIN = 0.7
+
+    /**
+     * 两个说法像不像：短串里有多大比例的字出现在长串里。
+     *
+     * 模型抄 OCR 的字常会错一两个（「讲师」写成「进师」），
+     * 所以不能只认一模一样。
+     */
+    private fun alike(a: String, b: String): Double {
+        if (a.isBlank() || b.isBlank()) return 0.0
+        val longer = if (a.length >= b.length) a else b
+        val shorter = if (a.length >= b.length) b else a
+        // 长度差太多就不像
+        if (shorter.length * 4 < longer.length * 3) return 0.0
+        return commonLength(longer, shorter).toDouble() / shorter.length
+    }
+
+    /** 最长公共子序列有多长。 */
+    private fun commonLength(a: String, b: String): Int {
+        var prev = IntArray(b.length + 1)
+        var cur = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            for (j in 1..b.length) {
+                cur[j] = if (a[i - 1] == b[j - 1]) {
+                    prev[j - 1] + 1
+                } else {
+                    maxOf(prev[j], cur[j - 1])
+                }
+            }
+            val t = prev
+            prev = cur
+            cur = t
+        }
+        return prev[b.length]
+    }
 
     /** 地址里的图片文件名。取不出来返回空。 */
     private fun fileNameOf(url: String): String? {

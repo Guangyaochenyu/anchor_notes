@@ -175,7 +175,12 @@ class NoteTask(
         }
         if (list.isEmpty()) return text
         val fixed = NoteImages.fix(text, list)
-        if (fixed != text) Log.i(TAG, "笔记里有图地址写坏了，已经按图上的字认回来")
+        if (fixed != text) {
+            Log.i(TAG, "笔记里有图地址写坏了，已经按图上的字认回来")
+            for (line in fixed.lines()) {
+                if (line.contains("![")) Log.i(TAG, "认回来的图：" + line.trim().take(120))
+            }
+        }
         return fixed
     }
 

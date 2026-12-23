@@ -20,6 +20,37 @@ class NoteImagesTest {
     )
 
     @Test
+    fun 文字有出入也能认回来() {
+        val shots = listOf(
+            ImageServer.Shot("b1.png", "http://127.0.0.1:8765/img/b1.png", "电子元器件零基础入门、尚硅谷讲师：张天宇"),
+        )
+        // 模型抄的时候错了一两个字：「讲师」写成「进师」，「宇」写成「禹」
+        val md = "![电子元器件零基礁入門、尚硅谷进师：张天禹]()"
+        val fixed = NoteImages.fix(md, shots)
+        assertTrue(fixed, fixed.contains("b1.png"))
+    }
+
+    @Test
+    fun 说法差太远就不乱认() {
+        val shots = listOf(
+            ImageServer.Shot("b1.png", "http://127.0.0.1:8765/img/b1.png", "芯板坊出"),
+        )
+        val md = "![完全不相干的一段话]()"
+        assertEquals(md, NoteImages.fix(md, shots))
+    }
+
+    @Test
+    fun 好几张图里挑最像的那张() {
+        val shots = listOf(
+            ImageServer.Shot("b1.png", "http://127.0.0.1:8765/img/b1.png", "芯板坊出"),
+            ImageServer.Shot("b2.png", "http://127.0.0.1:8765/img/b2.png", "硬件必备·模电必会·嵌入式入门第一课"),
+        )
+        val md = "![硬件必备·模电必会·嵌入式入门第一课]()"
+        val fixed = NoteImages.fix(md, shots)
+        assertTrue(fixed, fixed.contains("b2.png"))
+    }
+
+    @Test
     fun 地址没坏就不动() {
         val md = "![芯板坊出](http://127.0.0.1:8765/img/board-1.png)"
         assertEquals(md, NoteImages.fix(md, shots))
