@@ -26,6 +26,8 @@ class NoteTask(
     private val timeline: NoteTimeline? = null,
     /** 每一秒有多少条笔记用到了它：密度曲线靠它画。 */
     private val onDensity: (IntArray) -> Unit = {},
+    /** 现成的图：用来把笔记里写坏的图片地址认回来。 */
+    private val shots: () -> List<ImageServer.Shot> = { emptyList() },
 ) {
 
     @Volatile
@@ -148,13 +150,33 @@ class NoteTask(
             onStatus("笔记没更新：" + call.failure)
             return
         }
-        markdown = call.text
+        markdown = fixImages(call.text)
         notedUpTo = text.length
         lastStamp = refs.stamp
         lastAt = SystemClock.uptimeMillis()
         publish()
         Log.i(TAG, "课堂笔记已更新：" + markdown.length + " 字，耗时 " + (lastAt - started) + " ms")
         onStatus("课堂笔记 · 刚更新（" + (lastAt - started) + " ms）")
+    }
+
+    /**
+     * 把模型写坏的图片地址认回来。
+     *
+     * 模型写长地址经常丢，只留下图上的字；认回来之后页面才不会是一张张破图。
+     */
+    private fun fixImages(text: String): String {
+        for (line in text.lines()) {
+            if (line.contains("![")) Log.i(TAG, "笔记里的图：" + line.trim().take(120))
+        }
+        val list = try {
+            shots()
+        } catch (t: Throwable) {
+            emptyList<ImageServer.Shot>()
+        }
+        if (list.isEmpty()) return text
+        val fixed = NoteImages.fix(text, list)
+        if (fixed != text) Log.i(TAG, "笔记里有图地址写坏了，已经按图上的字认回来")
+        return fixed
     }
 
     private companion object {

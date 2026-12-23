@@ -112,13 +112,22 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
      * 存一张图，返回它的地址。
      *
      * 名字带序号和时间，不会互相覆盖。
+     *
+     * 图上写着什么另存一份：模型把地址写坏时，靠这个把图认回来。
      */
-    fun save(bitmap: Bitmap, prefix: String): String {
+    fun save(bitmap: Bitmap, prefix: String, note: String = ""): String {
         val name = "$prefix-${System.currentTimeMillis()}-${counter.incrementAndGet()}.png"
         val file = File(dir, name)
         return try {
             file.outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (note.isNotBlank()) {
+                try {
+                    File(dir, name + ".txt").writeText(note)
+                } catch (e: IOException) {
+                    Log.w(TAG, "写图注失败：" + e.message)
+                }
             }
             urlOf(name)
         } catch (e: IOException) {
@@ -147,9 +156,38 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
 
     /** 按名字取图片文件：网页里要显示图的时候直接从这里读。 */
     fun fileOf(name: String): File = File(dir, LocalImages.decode(name))
+
+    /**
+     * 现在存着的图：文件名、地址，还有图上写着什么。
+     *
+     * 图注存在同名的一个 txt 里，所以重开应用也还在。
+     */
+    fun shots(): List<ImageServer.Shot> {
+        val files = dir.listFiles() ?: return emptyList()
+        val out = ArrayList<ImageServer.Shot>()
+        for (file in files) {
+            if (!file.isFile || !file.name.endsWith(".png")) continue
+            val side = File(dir, file.name + ".txt")
+            val note = if (side.exists()) {
+                try {
+                    side.readText().trim()
+                } catch (e: Throwable) {
+                    ""
+                }
+            } else {
+                ""
+            }
+            out.add(ImageServer.Shot(file.name, urlOf(file.name), note))
+        }
+        return out
+    }
+
+    /** 图目录里的一张图。 */
+    data class Shot(val name: String, val url: String, val note: String)
+
     fun list(): List<String> {
         val files = dir.listFiles() ?: return emptyList()
-        return files.filter { it.isFile }.map { it.name }.sorted()
+        return files.filter { it.isFile && it.name.endsWith(".png") }.map { it.name }.sorted()
     }
 
     /** 处理一个请求。 */

@@ -373,6 +373,7 @@ class MainActivity : Activity() {
             onStatus = { status -> mainHandler.post { setNoteStatus(status) } },
             timeline = timeline,
             onDensity = { density -> mainHandler.post { noteCurve.setDensity(density) } },
+            shots = { imageServer.shots() },
         )
         // 一开 app 先摆一份全格式示例，用来检验各种排版。
         // 只是显示用，不进笔记：它不是课堂内容，不能当成已有笔记送进模型。
@@ -620,7 +621,7 @@ class MainActivity : Activity() {
                 for (crop in crops) {
                     val shotWidth = crop.bitmap.width
                     val shotHeight = crop.bitmap.height
-                    val url = imageServer.save(crop.bitmap, "board")
+                    val url = imageServer.save(crop.bitmap, "board", crop.text)
                     crop.bitmap.recycle()
                     if (url.isNotEmpty()) {
                         imageUrls.add(url)
