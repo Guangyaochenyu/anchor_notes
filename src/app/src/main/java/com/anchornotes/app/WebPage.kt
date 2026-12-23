@@ -50,10 +50,12 @@ object WebPage {
         // 逐字渐变：新字一个个浮现，旧字一个个淡出
         ".tin { animation: tin .34s cubic-bezier(.22,.7,.3,1) both; }\n" +
         ".tout { animation: tout .26s ease-in both; }\n" +
+        // 新条目整体轻轻淡入：列表的小圆点跟首字一起出来，别先孤零零挂一个点
+        ".tinitem { animation: tin .22s ease-out both; }\n" +
         "@keyframes tin { from { opacity: 0; } to { opacity: 1; } }\n" +
         "@keyframes tout { from { opacity: 1; } to { opacity: 0; } }\n" +
         "@media (prefers-reduced-motion: reduce) { .tin { animation: none; }" +
-        " .tout { animation: none; display: none; } }\n"
+        " .tout { animation: none; display: none; } .tinitem { animation: none; } }\n"
 
     /** OCR 页的样式：按坐标绝对定位。 */
     private const val OCR_STYLE =
@@ -139,6 +141,7 @@ object WebPage {
             // 新顺序：能对上的直接用旧条目（一个字都不动），对不上的用新条目，逐字浮现
             for (var j = 0; j < newBlocks.length; j++) {
                 if (matchedNew[j] !== undefined) {
+                    settle(oldBlocks[matchedNew[j]]);
                     holder.appendChild(oldBlocks[matchedNew[j]]);
                 } else {
                     markChars(newBlocks[j], 'tin', inDelay, step, tag);
@@ -219,8 +222,16 @@ object WebPage {
             return pairs;
         }
 
+        // 旧条目拿去复用前，先把动画痕迹擦掉：它已经显示到位了，别再动一下。
+        function settle(el) {
+            if (el.classList) { el.classList.remove('tinitem'); }
+            var spans = el.querySelectorAll('.tin');
+            for (var i = 0; i < spans.length; i++) { spans[i].classList.remove('tin'); }
+        }
+
         // 把条目里的字逐个套上动画类，延迟一个一个往后排。
         function markChars(el, cls, delayRef, step, tag) {
+            if (cls === 'tin' && el.classList) { el.classList.add('tinitem'); }
             var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
             var nodes = [], n;
             while ((n = walker.nextNode())) nodes.push(n);
