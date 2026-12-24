@@ -44,6 +44,17 @@ class NoteTask(
     private var lastAt = 0L
 
     /**
+     * 换回来以前存的笔记。
+     *
+     * 存下来的那份已经打好时间戳了，别再打一遍。
+     */
+    fun restore(markdown: String) {
+        if (markdown.isBlank()) return
+        this.markdown = markdown
+        onNote(markdown)
+    }
+
+    /**
      * 手动往笔记里加东西（比如截下来的画面）。
      *
      * 追加在最后一段下面；下次增量更新会把它当成已有笔记的一部分带上去。

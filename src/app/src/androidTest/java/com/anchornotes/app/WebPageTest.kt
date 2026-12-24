@@ -22,6 +22,21 @@ class WebPageTest {
     }
 
     @Test
+    fun 时间戳能点开视频() {
+        val page = WebPage.note("")
+        assertTrue(page, page.contains("stamp?ms="))
+        assertTrue(page, page.contains("data-t0"))
+        assertTrue(page, page.contains("cursor: pointer"))
+    }
+
+    @Test
+    fun 视频走到哪里笔记就亮哪里() {
+        val page = WebPage.note("")
+        assertTrue(page, page.contains("function highlight"))
+        assertTrue(page, page.contains(".cur {"))
+    }
+
+    @Test
     fun ocr页不一个字一个字地换() {
         val page = WebPage.ocr("")
         assertTrue(page, page.contains("var ANIMATE = false"))

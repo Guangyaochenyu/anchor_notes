@@ -32,7 +32,6 @@ object NoteStamps {
     /** 一行标好的结果：这行字、它用到的素材、它在素材里的位置。 */
     private class Marked(val line: String, val spans: List<Span>, val offset: Int)
 
-    private const val SPAN_OPEN = "<span class=\"ts\">"
     private const val SPAN_CLOSE = "</span>"
 
     private val IMAGE = Regex("!\\[[^\\]]*\\]\\(([^)\\s]+)\\)")
@@ -111,7 +110,9 @@ object NoteStamps {
 
     /** 在行尾补上时间标记。 */
     private fun append(line: String, t0: Long, t1: Long): String {
-        val mark = SPAN_OPEN + format(t0, t1) + SPAN_CLOSE
+        // 时间戳带着起止时刻：页面靠它跳视频，也靠它跟着视频高亮
+        val mark = "<span class=\"ts\" data-t0=\"" + t0 + "\" data-t1=\"" + t1 + "\">" +
+            format(t0, t1) + SPAN_CLOSE
         val body = line.trimEnd()
         // 表格行：标记塞进最后一格，别把表格撑出一列来
         if (body.startsWith("|") && body.endsWith("|")) {

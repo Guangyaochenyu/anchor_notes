@@ -102,6 +102,12 @@ class MainActivity : Activity() {
     /** 笔记区的标题行：显示笔记的更新状态。 */
     private lateinit var noteHeader: TextView
 
+    /** 复习按钮：开始或停下片段回放。 */
+    private lateinit var replayButton: TextView
+
+    /** 导出按钮：把笔记存成文件并分享。 */
+    private lateinit var exportButton: TextView
+
     /** 课堂笔记：随着课堂进行增量更新。 */
     private lateinit var noteTask: NoteTask
 
@@ -232,6 +238,22 @@ class MainActivity : Activity() {
     /** 要播的视频链接。随时能换。 */
     private var videoLink = BilibiliVideo.DEFAULT_LINK
 
+    // ---------- 复习 ----------
+    /** 复习要播的片段：笔记覆盖了视频的哪几段。 */
+    private var replaySegments: List<NoteReplays.Segment> = emptyList()
+
+    /** 现在在第几段。 */
+    private var replayIndex = -1
+
+    /** 复习模式开着吗。 */
+    private var replaying = false
+
+    /** 上一次高亮到哪一秒：不到一秒不重复刷。 */
+    private var highlightAt = -1L
+
+    /** 文字区现在显示第几页。 */
+    private var currentPage = 0
+
     /** 正在下载。 */
     @Volatile
     private var downloading = false
@@ -340,6 +362,13 @@ class MainActivity : Activity() {
         for ((index, tab) in tabs.withIndex()) {
             tab.setOnClickListener { showPage(index) }
         }
+        // 笔记页右上角：复习（只播有笔记的片段）和导出
+        replayButton = findViewById(R.id.note_replay)
+        exportButton = findViewById(R.id.note_export)
+        replayButton.setOnClickListener {
+            if (replaying) stopReplay() else startReplay()
+        }
+        exportButton.setOnClickListener { exportNote() }
         showPage(0)
 
         // 只读文本框：内容可以滚动查看，但点它不会弹输入法
@@ -369,7 +398,7 @@ class MainActivity : Activity() {
             client = m4Client,
             transcript = { latestPlain.toString() },
             ocr = { subtitleService.ocrRefs },
-            onNote = { markdown -> mainHandler.post { renderNote(markdown) } },
+            onNote = { markdown -> mainHandler.post { renderNote(markdown); saveNote(markdown) } },
             onStatus = { status -> mainHandler.post { setNoteStatus(status) } },
             timeline = timeline,
             onDensity = { density -> mainHandler.post { noteCurve.setDensity(density) } },
@@ -564,6 +593,7 @@ class MainActivity : Activity() {
      * 当前页的页签是灰的，其余是低饱和的品红。
      */
     private fun showPage(index: Int) {
+        currentPage = index
         for (i in pages.indices) {
             val current = i == index
             pages[i].visibility = if (current) View.VISIBLE else View.GONE
@@ -787,6 +817,8 @@ class MainActivity : Activity() {
         videoLink = prefs().getString(KEY_VIDEO_LINK, BilibiliVideo.DEFAULT_LINK)
             ?: BilibiliVideo.DEFAULT_LINK
         videoBadge.text = shortLink(videoLink)
+        // 这个视频以前听过：把存的笔记拿回来
+        loadSavedNote()
         videoBadge.setOnClickListener { openLinkInBrowser() }
         videoBadge.setOnLongClickListener { askForLink(); true }
         // 下载那边有事时通知这边
@@ -1232,7 +1264,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startPlayback() {
+    /**
+     * 开始播放。
+     *
+     * [transcribe] 是要不要顺手把这一段转写出来：
+     * 复习和跳时间戳只是回看，认一遍字太慢，所以不转写。
+     */
+    private fun startPlayback(transcribe: Boolean = true) {
         pendingPlay = false
         if (videoFile == null && streamingName == null) {
             toast("视频还没开始下载，点视频先下载")
@@ -1261,7 +1299,7 @@ class MainActivity : Activity() {
         playbackMs = startMs
         player.start()
         isPlaying = true
-        startTranscription(startMs)
+        if (transcribe) startTranscription(startMs)
         mainHandler.post(progressUpdater)
     }
 
@@ -1298,6 +1336,25 @@ class MainActivity : Activity() {
             noteCurve.setPosition(position)
             if (!userDragging) {
                 seekBar.progress = position.toInt()
+            }
+            // 复习模式：这一段放完了就跳到下一段，中间没笔记的地方不看
+            if (replaying) {
+                val segment = replaySegments.getOrNull(replayIndex)
+                if (segment != null && position >= segment.endMs) {
+                    val next = replayIndex + 1
+                    if (next < replaySegments.size) {
+                        replayIndex = next
+                        seekTo(replaySegments[next].startMs.toInt())
+                        updateReplayButton()
+                    } else {
+                        stopReplay()
+                    }
+                }
+            }
+            // 笔记跟着视频走：现在讲到哪一条，那一条就亮起来
+            if (currentPage == 1 && position - highlightAt > 400) {
+                highlightAt = position
+                noteWeb.evaluateJavascript("highlight(" + position + ")", null)
             }
             mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
         }
@@ -1598,6 +1655,12 @@ class MainActivity : Activity() {
                     showImageBig(zoom)
                     return true
                 }
+                // 笔记里的时间戳：点一下跳到视频的对应位置
+                val stamp = stampTargetOf(url)
+                if (stamp != null) {
+                    jumpToStamp(stamp)
+                    return true
+                }
                 if (url.startsWith("http://") || url.startsWith("https://")) {
                     openLink(url)
                     return true
@@ -1813,6 +1876,128 @@ class MainActivity : Activity() {
         setNoteStatus("课堂笔记 · 正在听…")
     }
 
+    // ---------- 复习 ----------
+
+    /**
+     * 点笔记里的时间戳：跳到视频的对应位置，接着往下播。
+     */
+    private fun jumpToStamp(ms: Long) {
+        if (!prepared) {
+            toast("视频还没准备好")
+            return
+        }
+        val target = ms.toInt().coerceIn(0, durationMs)
+        seekTo(target)
+        if (!isPlaying) startPlayback(transcribe = false)
+    }
+
+    /** 这个地址是笔记里的时间戳吗：是就返回那一刻的毫秒。 */
+    private fun stampTargetOf(url: String): Long? {
+        val marker = "stamp?ms="
+        val index = url.indexOf(marker)
+        if (index < 0) return null
+        val value = url.substring(index + marker.length).substringBefore("&")
+        return value.toLongOrNull()
+    }
+
+    /**
+     * 开始复习：只播笔记覆盖的那些片段。
+     *
+     * 笔记每条都带着时间戳，把它们排成一段一段；
+     * 中间没笔记的地方直接跳过去，只留下真正讲过的内容。
+     */
+    private fun startReplay() {
+        val segments = NoteReplays.segments(noteTask.current())
+        if (segments.isEmpty()) {
+            toast("笔记里还没有时间戳，先听一会儿")
+            return
+        }
+        replaySegments = segments
+        replayIndex = 0
+        replaying = true
+        seekTo(segments[0].startMs.toInt())
+        startPlayback(transcribe = false)
+        updateReplayButton()
+    }
+
+    /** 停下复习：回到正常播放。 */
+    private fun stopReplay() {
+        replaying = false
+        replayIndex = -1
+        updateReplayButton()
+    }
+
+    /** 复习按钮上的字：现在在第几段、这一段从哪开始。 */
+    private fun updateReplayButton() {
+        if (!replaying) {
+            replayButton.text = getString(R.string.note_replay)
+            return
+        }
+        val segment = replaySegments.getOrNull(replayIndex)
+        val clock = if (segment == null) "" else stampClock(segment.startMs)
+        replayButton.text = "停下 " + (replayIndex + 1) + "/" + replaySegments.size + " " + clock
+    }
+
+    /** 毫秒写成 mm:ss。 */
+    private fun stampClock(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        return String.format(java.util.Locale.US, "%02d:%02d", total / 60, total % 60)
+    }
+
+    /** 笔记存到本地：换个视频再回来还在。 */
+    private fun saveNote(markdown: String) {
+        if (markdown.isBlank()) return
+        val link = videoLink
+        val title = VideoLoader.title
+        Thread {
+            NoteStore.save(applicationContext, link, title, markdown)
+        }.apply {
+            isDaemon = true
+            name = "note-save"
+            start()
+        }
+    }
+
+    /** 把这个视频以前存的笔记拿出来接着用。 */
+    private fun loadSavedNote() {
+        val saved = NoteStore.load(this, videoLink)
+        if (saved.isBlank()) return
+        // 有真笔记了，排版示例就该让位
+        noteShowsSample = false
+        noteTask.restore(saved)
+        renderNote(saved)
+        setNoteStatus("课堂笔记 · 接着上次")
+    }
+
+    /** 导出：写一个 Markdown 文件，并把内容分享出去。 */
+    private fun exportNote() {
+        val markdown = noteTask.current()
+        if (markdown.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        val title = VideoLoader.title.ifBlank { "课堂笔记" }
+        val text = "# " + title + "\n\n> 来源：" + videoLink + "\n\n" + markdown
+        val dir = File(filesDir, "exports").apply { mkdirs() }
+        val file = File(dir, safeFileName(title) + ".md")
+        try {
+            file.writeText(text)
+        } catch (t: Throwable) {
+            toast("导出失败：" + t.message)
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND)
+        send.type = "text/markdown"
+        send.putExtra(Intent.EXTRA_SUBJECT, title)
+        send.putExtra(Intent.EXTRA_TEXT, text)
+        startActivity(Intent.createChooser(send, getString(R.string.note_export)))
+    }
+
+    /** 文件名里不能有的字符换成下划线。 */
+    private fun safeFileName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\\\"<>|]"), "_").trim()
+        return if (cleaned.isBlank()) "note" else cleaned.take(60)
+    }
     /**
      * 换视频：链接变了就把旧笔记清掉，新的一节课跟旧的对不上。
      */
@@ -1822,6 +2007,8 @@ class MainActivity : Activity() {
         prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
         noteTask.clear()
         noteShowsSample = false
+        // 这个视频以前听过：把存的笔记拿回来接着用
+        loadSavedNote()
     }
 
     /**

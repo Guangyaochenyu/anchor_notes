@@ -46,7 +46,12 @@ object WebPage {
         "hr { border: none; border-top: 1px solid #c9ced4; margin: 1.5em 0; }\n" +
         "a { color: #1a4d8f; text-decoration: underline; text-underline-offset: 2px; }\n" +
         "img { width: 60%; max-width: 100%; display: block; margin: .9em auto; border: 1px solid #e4e4e7; }\n" +
-        ".ts { color: #b3b3b3; font-size: .78em; margin-left: .4em; font-weight: normal; }\n" +
+        // 时间戳是个入口：点一下就跳到视频的对应位置
+        ".ts { color: #b3b3b3; font-size: .78em; margin-left: .4em; font-weight: normal;" +
+        " cursor: pointer; border-bottom: 1px dotted #c9ced4; }\n" +
+        ".ts:hover { color: #1a4d8f; border-bottom-color: #1a4d8f; }\n" +
+        // 正在讲的那一条：淡淡地染一下，让人知道笔记跟到哪了
+        ".cur { background: #fff7e0; }\n" +
         // 逐字渐变：新字一个个浮现，旧字一个个淡出
         ".tin { animation: tin .34s cubic-bezier(.22,.7,.3,1) both; }\n" +
         ".tout { animation: tout .26s ease-in both; }\n" +
@@ -227,6 +232,38 @@ object WebPage {
             if (el.classList) { el.classList.remove('tinitem'); }
             var spans = el.querySelectorAll('.tin');
             for (var i = 0; i < spans.length; i++) { spans[i].classList.remove('tin'); }
+        }
+
+        // 点时间戳：跳到视频的对应位置
+        document.addEventListener('click', function(e) {
+            var el = e.target;
+            if (!el || !el.getAttribute) return;
+            var t0 = el.getAttribute('data-t0');
+            if (!t0) return;
+            location.href = 'stamp?ms=' + t0;
+        });
+
+        // 视频走到哪里，笔记里的哪一条就亮起来
+        function highlight(ms) {
+            var spans = document.querySelectorAll('#c .ts');
+            var best = null;
+            var bestT = -1;
+            for (var i = 0; i < spans.length; i++) {
+                var t0 = parseInt(spans[i].getAttribute('data-t0') || '-1', 10);
+                if (t0 < 0 || t0 > ms) continue;
+                if (t0 >= bestT) { bestT = t0; best = spans[i]; }
+            }
+            var old = document.querySelectorAll('#c .cur');
+            for (var j = 0; j < old.length; j++) { old[j].classList.remove('cur'); }
+            if (!best) return;
+            var row = best.parentNode;
+            if (!row || !row.classList) return;
+            row.classList.add('cur');
+            if (row.scrollIntoViewIfNeeded) {
+                try { row.scrollIntoViewIfNeeded({ block: 'center' }); } catch (e2) { row.scrollIntoView(); }
+            } else if (row.scrollIntoView) {
+                row.scrollIntoView({ block: 'center' });
+            }
         }
 
         // 把条目里的字逐个套上动画类，延迟一个一个往后排。
