@@ -60,6 +60,53 @@ object NoteReplays {
     /** 一个单点的时间戳默认按这么长算。 */
     private const val DEFAULT_SPAN_MS = 8_000L
 
+    /** 一条笔记和它对应的那一刻。 */
+    class Point(
+        /** 笔记正文，不带时间戳。 */
+        val text: String,
+        /** 从这里开始。 */
+        val startMs: Long,
+        /** 到这里结束。 */
+        val endMs: Long,
+    )
+
+    /** 时间戳那个标签：<span class="ts" data-t0="..." data-t1="...">[00:12]</span> */
+    private val TAG = Regex("<span class=\"ts\"[^>]*>(.*?)</span>")
+
+    /**
+     * 把笔记里的时间戳标签洗掉，留下人能看的文字。
+     *
+     * 应用里的笔记带着这个标签，点一下能跳到视频的对应位置；
+     * 导出给别人时不能带着标签：微信、备忘录里会显示成一串代码。
+     */
+    fun plain(markdown: String): String = TAG.replace(markdown) { it.groupValues[1] }
+
+    /**
+     * 笔记和时刻的对照表：第几条笔记对应视频的哪一刻。
+     *
+     * 复习的时候对着这张表看，比在长长的笔记里翻要快。
+     */
+    fun timeline(markdown: String): List<Point> {
+        val out = ArrayList<Point>()
+        for (line in markdown.lines()) {
+            val match = STAMP.find(line) ?: continue
+            val t0 = match.groupValues[1].toLongOrNull() ?: continue
+            val t1 = match.groupValues[2].toLongOrNull() ?: continue
+            val text = cleanText(line)
+            if (text.isBlank()) continue
+            out += Point(text, t0, t1)
+        }
+        return out
+    }
+
+    /** 一行笔记去掉时间戳标签和 markdown 记号之后的正文。 */
+    private fun cleanText(line: String): String =
+        TAG.replace(line, "")
+            .replace("**", "")
+            .trim()
+            .trimStart('-', '*', ' ')
+            .trim()
+
     /**
      * 这个地址是笔记里的时间戳吗：是就返回那一刻的毫秒。
      *

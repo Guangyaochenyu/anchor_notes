@@ -1300,6 +1300,8 @@ class MainActivity : Activity() {
         player.start()
         isPlaying = true
         if (transcribe) startTranscription(startMs)
+        // 只留一个进度回调：不然跳段、高亮都会被重复执行
+        mainHandler.removeCallbacks(progressUpdater)
         mainHandler.post(progressUpdater)
     }
 
@@ -1318,6 +1320,8 @@ class MainActivity : Activity() {
     private fun seekTo(ms: Int) {
         if (!prepared) return
         playbackMs = ms.toLong()
+        // 一跳过去就让笔记重新对一次位置：跳到哪一行，就该亮哪一行
+        highlightAt = -1L
         noteCurve.setPosition(playbackMs)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             player.seekTo(ms.toLong(), MediaPlayer.SEEK_CLOSEST)
@@ -1352,7 +1356,8 @@ class MainActivity : Activity() {
                 }
             }
             // 笔记跟着视频走：现在讲到哪一条，那一条就亮起来
-            if (currentPage == 1 && position - highlightAt > 400) {
+            // 用绝对值：往回看也得跟上，不然跳回前面以后就卡在旧的那一行不动了
+            if (currentPage == 1 && (highlightAt < 0 || Math.abs(position - highlightAt) > 400)) {
                 highlightAt = position
                 noteWeb.evaluateJavascript("highlight(" + position + ")", null)
             }
@@ -1968,7 +1973,7 @@ class MainActivity : Activity() {
             return
         }
         val title = VideoLoader.title.ifBlank { "课堂笔记" }
-        val text = "# " + title + "\n\n> 来源：" + videoLink + "\n\n" + markdown
+        val text = exportText(title, markdown)
         val dir = File(filesDir, "exports").apply { mkdirs() }
         val file = File(dir, safeFileName(title) + ".md")
         try {
@@ -1982,6 +1987,29 @@ class MainActivity : Activity() {
         send.putExtra(Intent.EXTRA_SUBJECT, title)
         send.putExtra(Intent.EXTRA_TEXT, text)
         startActivity(Intent.createChooser(send, getString(R.string.note_export)))
+    }
+
+    /**
+     * 导出的正文：标题、来源、笔记，再加一张「时间点」对照表。
+     *
+     * 应用里的笔记带着时间戳标签，导出给别人时要去掉，不然微信里显示成一串代码；
+     * 顺手把每条笔记对应的时刻列出来，复习时对着表翻就行。
+     */
+    private fun exportText(title: String, markdown: String): String {
+        val body = NoteReplays.plain(markdown).trim()
+        val points = NoteReplays.timeline(markdown)
+        val out = StringBuilder()
+        out.append("# ").append(title).append("\n\n")
+        out.append("> 来源：").append(videoLink).append("\n\n")
+        out.append(body).append("\n")
+        if (points.isNotEmpty()) {
+            out.append("\n---\n\n## 时间点\n\n")
+            for (point in points) {
+                out.append("- ").append(stampClock(point.startMs))
+                    .append("  ").append(point.text).append("\n")
+            }
+        }
+        return out.toString()
     }
 
     /** 文件名里不能有的字符换成下划线。 */

@@ -46,4 +46,36 @@ class NoteReplaysTest {
         val md = "- 甲 " + stamp(3000L, 3000L) + "\n- 乙 " + stamp(3000L, 3000L)
         assertEquals(1, NoteReplays.segments(md).size)
     }
+
+
+    /** 导出去的笔记不能带着标签：微信里显示成一串代码就没法看了。 */
+    @Test
+    fun 导出时把标签洗掉() {
+        val md = "- 甲 " + stamp(12000L, 12000L) + "\n\n正文"
+        val plain = NoteReplays.plain(md)
+        assertTrue("不该再有标签：" + plain, !plain.contains("<span"))
+        assertTrue("也不该再有 data-t0：" + plain, !plain.contains("data-t0"))
+        assertTrue("字要留着：" + plain, plain.contains("- 甲"))
+        assertTrue("时刻要留着：" + plain, plain.contains("[00:01]"))
+    }
+
+    /** 时间点对照表：第几条笔记对应哪一刻。 */
+    @Test
+    fun 时间点对照表() {
+        val md = "- 甲第一条 " + stamp(1000L, 1000L) + "\n- 乙第二条 " + stamp(5000L, 9000L)
+        val points = NoteReplays.timeline(md)
+        assertEquals(2, points.size)
+        assertEquals("甲第一条", points[0].text)
+        assertEquals(1000L, points[0].startMs)
+        assertEquals("乙第二条", points[1].text)
+        assertEquals(5000L, points[1].startMs)
+        assertEquals(9000L, points[1].endMs)
+    }
+
+    /** 笔记里没有时间戳，对照表就是空的。 */
+    @Test
+    fun 没有时间戳就没有对照表() {
+        assertTrue(NoteReplays.timeline("- 甲\n- 乙").isEmpty())
+        assertTrue(NoteReplays.timeline("").isEmpty())
+    }
 }
