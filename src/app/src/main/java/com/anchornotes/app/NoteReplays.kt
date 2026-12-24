@@ -59,4 +59,18 @@ object NoteReplays {
 
     /** 一个单点的时间戳默认按这么长算。 */
     private const val DEFAULT_SPAN_MS = 8_000L
+
+    /**
+     * 这个地址是笔记里的时间戳吗：是就返回那一刻的毫秒。
+     *
+     * 网页点一下时间戳，地址会变成 stamp?ms=12000 这样；
+     * 这里把它还原成毫秒，不是时间戳就返回空。
+     */
+    fun targetOf(url: String): Long? {
+        val marker = "stamp?ms="
+        val index = url.indexOf(marker)
+        if (index < 0) return null
+        val value = url.substring(index + marker.length).substringBefore("&")
+        return value.toLongOrNull()
+    }
 }

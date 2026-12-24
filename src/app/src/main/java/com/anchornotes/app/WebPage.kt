@@ -235,10 +235,14 @@ object WebPage {
         }
 
         // 点时间戳：跳到视频的对应位置
+        // 往上找带 data-t0 的祖先：动画会把时间戳里的字拆成一个个小 span，
+        // 真点到的是里面那一个，字不一定落在时间戳自己身上。
         document.addEventListener('click', function(e) {
             var el = e.target;
-            if (!el || !el.getAttribute) return;
-            var t0 = el.getAttribute('data-t0');
+            if (!el || !el.closest) return;
+            var ts = el.closest('[data-t0]');
+            if (!ts) return;
+            var t0 = ts.getAttribute('data-t0');
             if (!t0) return;
             location.href = 'stamp?ms=' + t0;
         });
@@ -271,7 +275,12 @@ object WebPage {
             if (cls === 'tin' && el.classList) { el.classList.add('tinitem'); }
             var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
             var nodes = [], n;
-            while ((n = walker.nextNode())) nodes.push(n);
+            while ((n = walker.nextNode())) {
+                // 时间戳不拆字：它是入口，拆成一个个小 span 就不好点了
+                var p = n.parentNode;
+                if (p && p.closest && p.closest('.ts')) continue;
+                nodes.push(n);
+            }
             for (var k = 0; k < nodes.length; k++) {
                 var node = nodes[k];
                 var txt = node.nodeValue || '';

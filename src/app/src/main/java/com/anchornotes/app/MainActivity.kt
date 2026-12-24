@@ -1656,7 +1656,7 @@ class MainActivity : Activity() {
                     return true
                 }
                 // 笔记里的时间戳：点一下跳到视频的对应位置
-                val stamp = stampTargetOf(url)
+                val stamp = NoteReplays.targetOf(url)
                 if (stamp != null) {
                     jumpToStamp(stamp)
                     return true
@@ -1889,15 +1889,6 @@ class MainActivity : Activity() {
         val target = ms.toInt().coerceIn(0, durationMs)
         seekTo(target)
         if (!isPlaying) startPlayback(transcribe = false)
-    }
-
-    /** 这个地址是笔记里的时间戳吗：是就返回那一刻的毫秒。 */
-    private fun stampTargetOf(url: String): Long? {
-        val marker = "stamp?ms="
-        val index = url.indexOf(marker)
-        if (index < 0) return null
-        val value = url.substring(index + marker.length).substringBefore("&")
-        return value.toLongOrNull()
     }
 
     /**
