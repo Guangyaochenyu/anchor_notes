@@ -2549,6 +2549,70 @@ class MainActivity : Activity() {
         return StudyStats.report(entries.size, chars, cards, System.currentTimeMillis())
     }
 
+    /**
+     * 分享卡片：把这一节课的笔记变成图片发出去。
+     *
+     * 对标 B 站笔记公开：整理好的笔记发出去，别人看得到、也能收藏。
+     * 发的是结构化笔记：标题、要点、来源都在里面，不是截图。
+     */
+    private fun shareCard() {
+        val markdown = noteTask.current()
+        if (markdown.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        val title = VideoLoader.title.ifBlank { videoInfo?.title ?: "" }.ifBlank { "课堂笔记" }
+        val cards = currentShareCards()
+        if (cards.isEmpty()) {
+            toast("还没有可分享的内容")
+            return
+        }
+        toast("正在画卡片…")
+        Thread {
+            val dir = File(filesDir, "share").apply { mkdirs() }
+            val files = ArrayList<File>()
+            for (card in cards) {
+                val file = File(dir, ShareCard.fileName(title, card.index, card.total))
+                if (ShareCardImage.render(card, file)) files.add(file)
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                if (files.isEmpty()) {
+                    toast("卡片生成失败")
+                    return@post
+                }
+                startShareCards(title, files)
+            }
+        }.apply {
+            isDaemon = true
+            name = "share-card"
+            start()
+        }
+    }
+
+    /** 把画好的卡片发出去：好几张就一起发。 */
+    private fun startShareCards(title: String, files: List<File>) {
+        val send = Intent(Intent.ACTION_SEND)
+        send.type = "image/png"
+        send.putExtra(Intent.EXTRA_SUBJECT, title)
+        val uris = ArrayList<Uri>()
+        for (file in files) {
+            uris.add(ShareFileProvider.uriFor(this, file.name))
+        }
+        send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(send, "分享卡片"))
+    }
+
+    /** 现在的分享卡片：给界面和测试用。 */
+    internal fun currentShareCards(): List<ShareCard.Card> {
+        val markdown = noteTask.current()
+        if (markdown.isBlank()) return emptyList()
+        val title = VideoLoader.title.ifBlank { videoInfo?.title ?: "" }.ifBlank { "课堂笔记" }
+        val footer = ShareCard.footerOf(title, videoLink)
+        return ShareCard.paginate(title, markdown, footer)
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3867,7 +3931,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian", "WebDAV 同步", "学习报告")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian", "WebDAV 同步", "学习报告", "分享卡片")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3887,6 +3951,7 @@ class MainActivity : Activity() {
                     13 -> showVaultExport()
                     14 -> showWebDavMenu()
                     15 -> showStudyReport()
+                    16 -> shareCard()
                     else -> showChapterOutline()
                 }
             }

@@ -18,6 +18,13 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <!-- 分享出去的图片从这儿读：别的 App 拿 content:// 地址来取卡片 -->
+        <provider
+            android:name=".ShareFileProvider"
+            android:authorities="com.anchornotes.app.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
