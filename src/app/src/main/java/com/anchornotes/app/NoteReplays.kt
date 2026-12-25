@@ -120,4 +120,19 @@ object NoteReplays {
         val value = url.substring(index + marker.length).substringBefore("&")
         return value.toLongOrNull()
     }
+
+    /**
+     * 视频到这一刻，该看的是哪一条笔记。
+     *
+     * 找开始时刻不超过这一刻的最后一条：
+     * 播放跟着笔记走、书签记下当时讲的是什么，都靠它。
+     */
+    fun currentAt(markdown: String, ms: Long): Point? {
+        var best: Point? = null
+        for (point in timeline(markdown)) {
+            if (point.startMs > ms) continue
+            if (best == null || point.startMs >= best.startMs) best = point
+        }
+        return best
+    }
 }

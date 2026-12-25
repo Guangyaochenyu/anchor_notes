@@ -105,6 +105,12 @@ class MainActivity : Activity() {
     /** 复习按钮：开始或停下片段回放。 */
     private lateinit var replayButton: TextView
 
+    /** 重听按钮：只反复播这一段。 */
+    private lateinit var repeatButton: TextView
+
+    /** 书签按钮：记下此刻，或翻出以前记过的。 */
+    private lateinit var markButton: TextView
+
     /** 导出按钮：把笔记存成文件并分享。 */
     private lateinit var exportButton: TextView
 
@@ -248,6 +254,18 @@ class MainActivity : Activity() {
     /** 复习模式开着吗。 */
     private var replaying = false
 
+    /** 循环重听：只反复播这一段，不往下走。 */
+    private var loopMode = false
+
+    /** 复习状态：上次看到哪、打了哪些书签。 */
+    private var reviewState = ReviewState.State()
+
+    /** 笔记一共分成几段：按钮上要显示「第几段/共几段」。 */
+    private var segmentCount = 0
+
+    /** 笔记页标题行现在显示的状态。 */
+    private var noteStatusText = ""
+
     /** 上一次高亮到哪一秒：不到一秒不重复刷。 */
     private var highlightAt = -1L
 
@@ -362,12 +380,16 @@ class MainActivity : Activity() {
         for ((index, tab) in tabs.withIndex()) {
             tab.setOnClickListener { showPage(index) }
         }
-        // 笔记页右上角：复习（只播有笔记的片段）和导出
+        // 笔记页右上角：复习（只播有笔记的片段）、重听、书签、导出
         replayButton = findViewById(R.id.note_replay)
+        repeatButton = findViewById(R.id.note_repeat)
+        markButton = findViewById(R.id.note_marks)
         exportButton = findViewById(R.id.note_export)
         replayButton.setOnClickListener {
             if (replaying) stopReplay() else startReplay()
         }
+        repeatButton.setOnClickListener { toggleRepeat() }
+        markButton.setOnClickListener { showMarks() }
         exportButton.setOnClickListener { exportNote() }
         showPage(0)
 
@@ -819,6 +841,8 @@ class MainActivity : Activity() {
         videoBadge.text = shortLink(videoLink)
         // 这个视频以前听过：把存的笔记拿回来
         loadSavedNote()
+        // 上次复习到哪、打过什么书签
+        loadReviewState()
         videoBadge.setOnClickListener { openLinkInBrowser() }
         videoBadge.setOnLongClickListener { askForLink(); true }
         // 下载那边有事时通知这边
@@ -1345,13 +1369,22 @@ class MainActivity : Activity() {
             if (replaying) {
                 val segment = replaySegments.getOrNull(replayIndex)
                 if (segment != null && position >= segment.endMs) {
-                    val next = replayIndex + 1
-                    if (next < replaySegments.size) {
-                        replayIndex = next
-                        seekTo(replaySegments[next].startMs.toInt())
-                        updateReplayButton()
+                    if (loopMode) {
+                        // 重听：这一段再来一遍
+                        seekTo(segment.startMs.toInt())
                     } else {
-                        stopReplay()
+                        val next = replayIndex + 1
+                        if (next < replaySegments.size) {
+                            replayIndex = next
+                            seekTo(replaySegments[next].startMs.toInt())
+                            updateReplayButton()
+                            saveReplayProgress()
+                        } else {
+                            stopReplay()
+                            // 复习完了：进度清掉，下次从头再来
+                            reviewState = ReviewState.saveProgress(this@MainActivity, videoLink, 0L, 0)
+                            updateReplayButton()
+                        }
                     }
                 }
             }
@@ -1557,6 +1590,9 @@ class MainActivity : Activity() {
      */
     private fun renderNote(markdown: String) {
         pendingNoteHtml = HtmlRender.html(markdown)
+        // 笔记一改，能分成几段也跟着变：按钮上要显示这个数
+        segmentCount = NoteReplays.segments(markdown).size
+        updateReplayButton()
         flushNote()
     }
 
@@ -1564,8 +1600,19 @@ class MainActivity : Activity() {
      * 笔记页的标题行：显示更新状态，顺带提醒这里点一下能看排版示例。
      */
     private fun setNoteStatus(status: String) {
+        noteStatusText = status
+        updateNoteHeader()
+    }
+
+    /**
+     * 标题行上摆什么。
+     *
+     * 有状态就摆状态，没状态才摆「点此看排版示例」：
+     * 这一行右边挤着四个按钮，标题太长会被截掉。
+     */
+    private fun updateNoteHeader() {
         val hint = getString(R.string.note_header_hint)
-        noteHeader.text = if (status.isBlank()) hint else status + " · " + hint
+        noteHeader.text = if (noteStatusText.isBlank()) hint else noteStatusText
     }
 
     /**
@@ -1878,7 +1925,7 @@ class MainActivity : Activity() {
         if (!noteShowsSample) return
         noteShowsSample = false
         noteTask.clear()
-        setNoteStatus("课堂笔记 · 正在听…")
+        setNoteStatus("正在听…")
     }
 
     // ---------- 复习 ----------
@@ -1909,29 +1956,145 @@ class MainActivity : Activity() {
             return
         }
         replaySegments = segments
-        replayIndex = 0
+        segmentCount = segments.size
+        loopMode = false
+        // 上次复习到哪儿，就从那儿接着看
+        var index = reviewState.segment
+        if (index !in segments.indices) index = 0
+        replayIndex = index
         replaying = true
-        seekTo(segments[0].startMs.toInt())
+        seekTo(segments[index].startMs.toInt())
         startPlayback(transcribe = false)
         updateReplayButton()
     }
 
     /** 停下复习：回到正常播放。 */
     private fun stopReplay() {
+        // 先把看到哪儿记下来，再清状态
+        saveReplayProgress()
         replaying = false
+        loopMode = false
         replayIndex = -1
         updateReplayButton()
     }
 
-    /** 复习按钮上的字：现在在第几段、这一段从哪开始。 */
+    /**
+     * 复习、重听、书签这三个按钮上的字。
+     *
+     * 这一行右边挤着四个按钮，字不能长：
+     * 复习说清在第几段，重听说清开没开，书签说清打了几个。
+     */
     private fun updateReplayButton() {
-        if (!replaying) {
+        if (replaying) {
+            val segment = replaySegments.getOrNull(replayIndex)
+            val clock = if (segment == null) "" else " " + stampClock(segment.startMs)
+            replayButton.text = if (loopMode) {
+                "停重听"
+            } else {
+                "停下 " + (replayIndex + 1) + "/" + replaySegments.size + clock
+            }
+        } else if (reviewState.progressMs > 0 && segmentCount > 0) {
+            val index = reviewState.segment.coerceIn(0, segmentCount - 1)
+            replayButton.text = "继续 " + (index + 1) + "/" + segmentCount
+        } else {
             replayButton.text = getString(R.string.note_replay)
+        }
+        repeatButton.text = getString(if (loopMode) R.string.note_repeat_stop else R.string.note_repeat)
+        markButton.text = if (reviewState.marks.isEmpty()) {
+            getString(R.string.note_marks)
+        } else {
+            getString(R.string.note_marks) + " " + reviewState.marks.size
+        }
+    }
+
+    /**
+     * 重听：只反复播这一段，不往下走。
+     *
+     * 正在复习时重听当前那段；没在复习，就重听此刻笔记对应的那一段。
+     */
+    private fun toggleRepeat() {
+        if (loopMode) {
+            loopMode = false
+            replaying = false
+            replayIndex = -1
+            updateReplayButton()
             return
         }
-        val segment = replaySegments.getOrNull(replayIndex)
-        val clock = if (segment == null) "" else stampClock(segment.startMs)
-        replayButton.text = "停下 " + (replayIndex + 1) + "/" + replaySegments.size + " " + clock
+        val segments = NoteReplays.segments(noteTask.current())
+        if (segments.isEmpty()) {
+            toast("笔记里还没有时间戳，先听一会儿")
+            return
+        }
+        // 找现在讲的是哪一段
+        var index = -1
+        if (replaying && replayIndex in segments.indices) {
+            index = replayIndex
+        } else {
+            for (i in segments.indices) {
+                if (segments[i].startMs <= playbackMs) index = i
+            }
+        }
+        if (index < 0) {
+            toast("先听一会儿，笔记里有了时间戳才能重听")
+            return
+        }
+        val segment = segments[index]
+        replaySegments = listOf(segment)
+        replayIndex = 0
+        loopMode = true
+        replaying = true
+        seekTo(segment.startMs.toInt())
+        startPlayback(transcribe = false)
+        updateReplayButton()
+    }
+
+    /**
+     * 书签：翻出以前记过的，也可以顺手记下此刻。
+     */
+    private fun showMarks() {
+        val marks = reviewState.marks
+        val builder = AlertDialog.Builder(this)
+        builder.setTitle(R.string.note_marks)
+        if (marks.isEmpty()) {
+            builder.setMessage("还没有书签。\n播放的时候点「记下当前」，就把这一刻存下来。")
+            builder.setPositiveButton(R.string.note_mark_now) { _, _ -> markCurrent() }
+            builder.setNegativeButton(android.R.string.cancel, null)
+        } else {
+            val labels = marks.map { stampClock(it.ms) + "  " + it.text }.toTypedArray()
+            builder.setItems(labels) { _, which -> jumpToStamp(marks[which].ms) }
+            builder.setPositiveButton(R.string.note_mark_now) { _, _ -> markCurrent() }
+            builder.setNegativeButton(android.R.string.cancel, null)
+        }
+        builder.show()
+    }
+
+    /** 记下这一刻：视频的位置，加上这一刻讲的笔记。 */
+    private fun markCurrent() {
+        if (playbackMs <= 0) {
+            toast("视频还没开始播")
+            return
+        }
+        val point = NoteReplays.currentAt(noteTask.current(), playbackMs)
+        val text = point?.text ?: "第 " + stampClock(playbackMs)
+        reviewState = ReviewState.addMark(this, videoLink, playbackMs, text)
+        toast("已记下 " + stampClock(playbackMs))
+        updateReplayButton()
+    }
+
+    /** 记下复习到哪儿了：下次接着看。 */
+    private fun saveReplayProgress() {
+        val index = replayIndex
+        if (index < 0 || index >= replaySegments.size) return
+        val segment = replaySegments[index]
+        reviewState = ReviewState.saveProgress(this, videoLink, segment.startMs, index)
+        updateNoteHeader()
+    }
+
+    /** 把这个视频上次复习到哪、有哪些书签，读出来。 */
+    private fun loadReviewState() {
+        reviewState = ReviewState.load(this, videoLink)
+        updateReplayButton()
+        updateNoteHeader()
     }
 
     /** 毫秒写成 mm:ss。 */
@@ -1962,7 +2125,7 @@ class MainActivity : Activity() {
         noteShowsSample = false
         noteTask.restore(saved)
         renderNote(saved)
-        setNoteStatus("课堂笔记 · 接着上次")
+        setNoteStatus("接着上次")
     }
 
     /** 导出：写一个 Markdown 文件，并把内容分享出去。 */
@@ -2028,6 +2191,8 @@ class MainActivity : Activity() {
         noteShowsSample = false
         // 这个视频以前听过：把存的笔记拿回来接着用
         loadSavedNote()
+        // 换了一节课，复习进度和书签也跟着换
+        loadReviewState()
     }
 
     /**

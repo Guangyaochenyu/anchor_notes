@@ -21,6 +21,10 @@
     <string name="capture_image_desc">截取的画面</string>
     <string name="note_header_hint">点此看排版示例</string>
     <string name="note_replay">复习</string>
+    <string name="note_repeat">重听</string>
+    <string name="note_repeat_stop">停重听</string>
+    <string name="note_marks">书签</string>
+    <string name="note_mark_now">记下当前</string>
     <string name="note_export">导出</string>
     <string name="sample_title">排版示例：表格、图片、代码块都在这里</string>
     <string name="sample_close">关闭</string>

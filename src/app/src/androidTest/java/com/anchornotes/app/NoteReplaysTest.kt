@@ -78,4 +78,14 @@ class NoteReplaysTest {
         assertTrue(NoteReplays.timeline("- 甲\n- 乙").isEmpty())
         assertTrue(NoteReplays.timeline("").isEmpty())
     }
+
+    /** 视频到这一刻，该看的是哪一条。 */
+    @Test
+    fun 到这一刻该看哪一条() {
+        val md = "- 甲 " + stamp(1000L, 1000L) + "\n- 乙 " + stamp(5000L, 9000L)
+        assertEquals("甲", NoteReplays.currentAt(md, 3000L)?.text)
+        assertEquals("乙", NoteReplays.currentAt(md, 7000L)?.text)
+        // 还没到第一条，就没什么可看的
+        assertTrue(NoteReplays.currentAt(md, 500L) == null)
+    }
 }
