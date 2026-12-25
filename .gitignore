@@ -38,3 +38,7 @@
 
 # 临时视频：与 src/app/src/main/assets/a.mp4 是同一个文件
 /b.mp4
+# 本地假 WebDAV 服务器：给 WebDAV 同步做端到端验证用
+!/.tools/run_fake_dav.sh
+!/.tools/fake_dav/
+!/.tools/fake_dav/**
