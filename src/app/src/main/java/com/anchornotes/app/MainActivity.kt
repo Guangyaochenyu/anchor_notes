@@ -9,9 +9,11 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.media.AudioFormat
@@ -21,6 +23,7 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -48,6 +51,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -73,6 +77,9 @@ internal const val AUTO_OCR_INTERVAL_MS = 15_000L
 
 /** 挑本机视频文件时用的请求号。 */
 private const val REQ_LOCAL_FILE = 4321
+
+/** 拍照用的请求号。 */
+private const val REQ_SCAN_PHOTO = 4322
 
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
@@ -140,6 +147,9 @@ class MainActivity : Activity() {
 
     /** 译按钮：把这节课的笔记翻成另一种语言。 */
     private lateinit var translateButton: TextView
+
+    /** 扫按钮：拍黑板、拍幻灯片，认出来的字变成笔记。 */
+    private lateinit var scanButton: TextView
 
     /** 问按钮：把这节课的笔记拿去问模型。 */
     private lateinit var askButton: TextView
@@ -295,6 +305,15 @@ class MainActivity : Activity() {
     /** 本机音频：导入进来的音频，转写读的就是它。 */
     private var audioFile: File? = null
 
+    /** 扫描页：拍下来的板书、幻灯片，一页一张。 */
+    private val scanPages = ArrayList<ScanPages.Page>()
+
+    /** 扫描页的照片：跟 scanPages 挨着，顺序一样。 */
+    private val scanImages = ArrayList<File>()
+
+    /** 正在拍的那张照片：拍完才知道写到哪儿了。 */
+    private var pendingScanFile: File? = null
+
     /** 导入进来的文档（PDF、幻灯片、图片）：认出来的字就是这节课的笔记。 */
     private var importedPages: List<String> = emptyList()
 
@@ -446,6 +465,7 @@ class MainActivity : Activity() {
         structureButton = findViewById(R.id.note_structure)
         askButton = findViewById(R.id.note_ask)
         translateButton = findViewById(R.id.note_translate)
+        scanButton = findViewById(R.id.note_scan)
         quizButton = findViewById(R.id.note_quiz)
         exportButton = findViewById(R.id.note_export)
         replayButton.setOnClickListener {
@@ -457,6 +477,7 @@ class MainActivity : Activity() {
         structureButton.setOnClickListener { showStructure() }
         askButton.setOnClickListener { askQuestion() }
         translateButton.setOnClickListener { askTranslate() }
+        scanButton.setOnClickListener { showScans() }
         quizButton.setOnClickListener { startQuiz() }
         exportButton.setOnClickListener { exportNote() }
         showPage(0)
@@ -1366,6 +1387,10 @@ class MainActivity : Activity() {
     /** 挑完文件：把它复制进来。 */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN_PHOTO) {
+            onScanCaptured()
+            return
+        }
         if (requestCode != REQ_LOCAL_FILE) return
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
@@ -1486,6 +1511,186 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             Log.w(TAG, "认字失败：" + t.message)
             ""
+        }
+    }
+
+    /**
+     * 扫描页：拍一张、删一张、导成 PDF 都在这儿。
+     *
+     * 对标 Notelec 的「拍照记板书」：把黑板和幻灯片一页页拍下来，
+     * 认出来的字就是笔记，最后能导成一份 PDF 发出去。
+     */
+    private fun showScans() {
+        if (scanPages.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("扫描板书")
+                .setMessage("把黑板、幻灯片一页页拍下来，认出来的字会变成笔记，最后能导成 PDF。")
+                .setPositiveButton("拍一张") { _, _ -> takeScanPhoto() }
+                .setNegativeButton("知道了", null)
+                .show()
+            return
+        }
+        val labels = ArrayList<String>()
+        for (page in ScanPages.order(scanPages)) {
+            labels.add(ScanPages.pageLabel(page.index) + "　" + page.title)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("扫描页（" + scanPages.size + " 页）")
+            .setItems(labels.toTypedArray()) { _, _ -> }
+            .setPositiveButton("拍一张") { _, _ -> takeScanPhoto() }
+            .setNeutralButton("导 PDF") { _, _ -> exportScans() }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 拍一张：照片先写进自己的目录，拍完再认字。 */
+    private fun takeScanPhoto() {
+        val dir = scanDir()
+        if (!dir.exists()) dir.mkdirs()
+        val file = File(dir, "scan-" + System.currentTimeMillis() + ".jpg")
+        val uri = Uri.Builder()
+            .scheme("content")
+            .authority("com.anchornotes.app.scans")
+            .appendPath(file.name)
+            .build()
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        intent.clipData = android.content.ClipData.newRawUri("scan", uri)
+        pendingScanFile = file
+        try {
+            startActivityForResult(intent, REQ_SCAN_PHOTO)
+        } catch (_: Throwable) {
+            pendingScanFile = null
+            toast("这台设备上没有相机")
+        }
+    }
+
+    /** 拍完了：认字，成为新的一页。 */
+    private fun onScanCaptured() {
+        val file = pendingScanFile
+        pendingScanFile = null
+        if (file == null || !file.exists() || file.length() <= 0L) {
+            toast("没拍成")
+            return
+        }
+        Thread {
+            val bitmap = LocalFiles.decodeImage(file)
+            val text = if (bitmap == null) {
+                ""
+            } else {
+                val recognized = recognizePage(bitmap)
+                bitmap.recycle()
+                recognized
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                scanImages.add(file)
+                scanPages.add(
+                    ScanPages.Page(
+                        scanPages.size + 1,
+                        ScanPages.guessTitle(text),
+                        text,
+                        file.name,
+                    )
+                )
+                toast("已扫第 " + scanPages.size + " 页")
+            }
+        }.apply {
+            isDaemon = true
+            name = "scan-ocr"
+            start()
+        }
+    }
+
+    /**
+     * 塞一张扫描页进去：照片 + 认出来的字。
+     *
+     * 相机拍完走的是同一条路，这里是给测试用的那条。
+     */
+    internal fun addScanPage(image: File, text: String) {
+        scanImages.add(image)
+        scanPages.add(
+            ScanPages.Page(
+                scanPages.size + 1,
+                ScanPages.guessTitle(text),
+                text,
+                image.name,
+            )
+        )
+    }
+
+    /** 扫描页的照片放在哪儿。 */
+    private fun scanDir(): File = File(filesDir, "scans")
+
+    /** 把扫描页导成 PDF：每页一张照片，照片底下写认出来的字。 */
+    private fun exportScans() {
+        if (scanPages.isEmpty()) {
+            toast("还没扫")
+            return
+        }
+        val dir = File(filesDir, "exports").apply { mkdirs() }
+        val file = File(dir, exportFileName("扫描件", "pdf"))
+        if (!exportScanPdf(file)) {
+            toast("导出失败")
+            return
+        }
+        toast("已导出 " + file.name)
+        val send = Intent(Intent.ACTION_SEND)
+        send.type = "text/plain"
+        send.putExtra(Intent.EXTRA_SUBJECT, "扫描件")
+        send.putExtra(Intent.EXTRA_TEXT, "扫描件已导出：" + file.name)
+        startActivity(Intent.createChooser(send, getString(R.string.note_export)))
+    }
+
+    /**
+     * 扫描页写成 PDF：一页一张图，图下写认出来的字。
+     *
+     * 照片按页自己的文件名找，不按顺序猜：删掉一页、重排一下也不会张冠李戴。
+     */
+    internal fun exportScanPdf(target: File): Boolean {
+        if (scanPages.isEmpty()) return false
+        return try {
+            val doc = PdfDocument()
+            val width = ScanPages.pdfPageWidth()
+            val height = ScanPages.pdfPageHeight()
+            val paint = Paint()
+            paint.textSize = 16f
+            val ordered = ScanPages.order(scanPages)
+            for ((index, page) in ordered.withIndex()) {
+                val info = PdfDocument.PageInfo.Builder(width, height, index + 1).create()
+                val pdfPage = doc.startPage(info)
+                val canvas = pdfPage.canvas
+                canvas.drawColor(Color.WHITE)
+                var y = 30f
+                if (page.imageName.isNotEmpty()) {
+                    val bitmap = LocalFiles.decodeImage(File(scanDir(), page.imageName))
+                    if (bitmap != null) {
+                        val scale = minOf(
+                            (width - 40f) / bitmap.width.toFloat(),
+                            (height * 0.65f) / bitmap.height.toFloat(),
+                        )
+                        val w = bitmap.width * scale
+                        val h = bitmap.height * scale
+                        canvas.drawBitmap(bitmap, null, RectF(20f, 30f, 20f + w, 30f + h), null)
+                        bitmap.recycle()
+                        y = 30f + h + 24f
+                    }
+                }
+                for (line in page.text.split("\n")) {
+                    if (y > height - 30f) break
+                    canvas.drawText(line, 24f, y, paint)
+                    y += 22f
+                }
+                doc.finishPage(pdfPage)
+            }
+            target.parentFile?.mkdirs()
+            FileOutputStream(target).use { doc.writeTo(it) }
+            doc.close()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "扫描件导出失败：" + t.message)
+            false
         }
     }
 
