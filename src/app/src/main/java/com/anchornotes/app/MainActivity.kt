@@ -135,6 +135,9 @@ class MainActivity : Activity() {
     /** 自测卡片的状态：每张卡记得多牢、下次什么时候该复习。 */
     private var quizState = QuizState.Cards()
 
+    /** 问按钮：把这节课的笔记拿去问模型。 */
+    private lateinit var askButton: TextView
+
     /** 结构按钮：把这节课的几种整理放在一起选。 */
     private lateinit var structureButton: TextView
 
@@ -426,6 +429,7 @@ class MainActivity : Activity() {
         markButton = findViewById(R.id.note_marks)
         chapterButton = findViewById(R.id.note_chapters)
         structureButton = findViewById(R.id.note_structure)
+        askButton = findViewById(R.id.note_ask)
         quizButton = findViewById(R.id.note_quiz)
         exportButton = findViewById(R.id.note_export)
         replayButton.setOnClickListener {
@@ -435,6 +439,7 @@ class MainActivity : Activity() {
         markButton.setOnClickListener { showMarks() }
         chapterButton.setOnClickListener { showChapters() }
         structureButton.setOnClickListener { showStructure() }
+        askButton.setOnClickListener { askQuestion() }
         quizButton.setOnClickListener { startQuiz() }
         exportButton.setOnClickListener { exportNote() }
         showPage(0)
@@ -2285,6 +2290,55 @@ class MainActivity : Activity() {
     }
 
     /**
+     * 问一句：把这节课的笔记和问题一起给模型，让它只根据笔记回答。
+     */
+    private fun askQuestion() {
+        val markdown = noteTask.current()
+        if (markdown.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        val input = android.widget.EditText(this)
+        input.hint = "想问什么"
+        AlertDialog.Builder(this)
+            .setTitle("问这节课")
+            .setView(input)
+            .setPositiveButton("问") { _, _ ->
+                val question = input.text.toString().trim()
+                if (question.isEmpty()) return@setPositiveButton
+                askAsync(question, markdown)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 后台问模型，完了回主线程显示。 */
+    private fun askAsync(question: String, markdown: String) {
+        toast("正在想…")
+        Thread {
+            // 送进去的是干净的正文：标签和标记对模型没用，还占地方
+            val context = NoteReplays.plain(markdown).take(ASK_CONTEXT_CHARS)
+            val call = m4Client.ask(question, context)
+            mainHandler.post {
+                val text = call.text
+                if (text.isNullOrBlank()) {
+                    toast("没问出结果：" + call.failure)
+                    return@post
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("回答")
+                    .setMessage(text)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
+        }.apply {
+            isDaemon = true
+            name = "ask-note"
+            start()
+        }
+    }
+
+    /**
      * 结构：把这节课的几种整理放在一起选。
      *
      * 章节、画面页、思维导图、说话人——四样都是「同一节课的另一种看法」，
@@ -2330,17 +2384,27 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** 今日复习：到期的卡，点一下跳回那一刻。 */
+    /**
+     * 今天该复习的：欠着的优先，新卡最多占一半。
+     *
+     * 每天只推几张：一次推二十张等于没推。
+     */
+    internal fun todayPlan(): DailyReview.Plan {
+        quizState = QuizState.load(this, videoLink)
+        return DailyReview.plan(quizState.list, System.currentTimeMillis())
+    }
+
+    /** 今日复习：今天该过的那几张，点一下跳回那一刻。 */
     private fun showDueQuiz() {
-        val cards = dueQuizCards()
-        if (cards.isEmpty()) {
-            toast("今天没有该复习的卡")
+        val plan = todayPlan()
+        if (plan.cards.isEmpty()) {
+            toast(DailyReview.reminder(plan))
             return
         }
-        val labels = cards.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
+        val labels = plan.cards.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("今天该复习的")
-            .setItems(labels) { _, which -> jumpToStamp(cards[which].atMs) }
+            .setTitle(DailyReview.summary(plan, System.currentTimeMillis()))
+            .setItems(labels) { _, which -> jumpToStamp(plan.cards[which].atMs) }
             .setPositiveButton(android.R.string.ok, null)
             .show()
     }
