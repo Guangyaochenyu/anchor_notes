@@ -31,6 +31,10 @@
 !/.tools/extract_frames.py
 # 真机装机脚本
 !/.tools/remote_install_021_usb.ps1
+# 真机连不上时的诊断、真机验证与清理
+!/.tools/remote_check_usb_020.ps1
+!/.tools/remote_verify_021i.ps1
+!/.tools/remote_cleanup_021.ps1
 
 # 临时视频：与 src/app/src/main/assets/a.mp4 是同一个文件
 /b.mp4
