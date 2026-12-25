@@ -135,6 +135,9 @@ class MainActivity : Activity() {
     /** 自测卡片的状态：每张卡记得多牢、下次什么时候该复习。 */
     private var quizState = QuizState.Cards()
 
+    /** 译按钮：把这节课的笔记翻成另一种语言。 */
+    private lateinit var translateButton: TextView
+
     /** 问按钮：把这节课的笔记拿去问模型。 */
     private lateinit var askButton: TextView
 
@@ -430,6 +433,7 @@ class MainActivity : Activity() {
         chapterButton = findViewById(R.id.note_chapters)
         structureButton = findViewById(R.id.note_structure)
         askButton = findViewById(R.id.note_ask)
+        translateButton = findViewById(R.id.note_translate)
         quizButton = findViewById(R.id.note_quiz)
         exportButton = findViewById(R.id.note_export)
         replayButton.setOnClickListener {
@@ -440,6 +444,7 @@ class MainActivity : Activity() {
         chapterButton.setOnClickListener { showChapters() }
         structureButton.setOnClickListener { showStructure() }
         askButton.setOnClickListener { askQuestion() }
+        translateButton.setOnClickListener { askTranslate() }
         quizButton.setOnClickListener { startQuiz() }
         exportButton.setOnClickListener { exportNote() }
         showPage(0)
@@ -2306,6 +2311,83 @@ class MainActivity : Activity() {
     }
 
     /**
+     * 翻成别的语言：先选语种，再把整篇笔记送过去翻。
+     */
+    private fun askTranslate() {
+        val markdown = noteTask.current()
+        if (markdown.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        val langs = Translate.supported()
+        if (langs.isEmpty()) {
+            toast("没有能翻的语言")
+            return
+        }
+        val labels = langs.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("翻成什么语言")
+            .setItems(labels) { _, which -> translateAsync(markdown, langs[which]) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 后台翻译，完了存下来并显示对照。 */
+    private fun translateAsync(markdown: String, to: Translate.Lang) {
+        toast("正在翻…")
+        Thread {
+            val rows = Translate.lines(markdown)
+            if (rows.isEmpty()) {
+                mainHandler.post { toast("没有能翻的内容") }
+                return@Thread
+            }
+            val original = rows.joinToString("\n") { it.second }
+            val from = Translate.detect(original)
+            val request = Translate.translateRequest(original, from, to, Translate.glossary(original))
+            if (request.isBlank()) {
+                mainHandler.post { toast("不用翻：原文已经是这种语言了") }
+                return@Thread
+            }
+            val call = m4Client.translate(request)
+            val translated = call.text.orEmpty().lines().map { it.trim() }.filter { it.isNotEmpty() }
+            // 模型是一段对一段翻的：按行号对回去
+            val map = HashMap<String, String>()
+            for ((index, row) in rows.withIndex()) {
+                val line = translated.getOrNull(index) ?: break
+                map[row.first] = line
+            }
+            if (map.isEmpty()) {
+                mainHandler.post { toast("没翻出结果：" + call.failure) }
+                return@Thread
+            }
+            val saved = TranslationStore.save(this, videoLink, TranslationStore.Saved(to.code, map))
+            mainHandler.post { showTranslation(saved) }
+        }.apply {
+            isDaemon = true
+            name = "translate-note"
+            start()
+        }
+    }
+
+    /** 显示原文和译文的对照。 */
+    private fun showTranslation(saved: TranslationStore.Saved) {
+        val rows = Translate.lines(noteTask.current())
+        val text = rows.mapNotNull { row ->
+            val line = saved.lines[row.first] ?: return@mapNotNull null
+            row.second + "  ⇒  " + line
+        }.joinToString("\n")
+        if (text.isBlank()) {
+            toast("没有译文")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("译文")
+            .setMessage(text)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /**
      * 问一句：把这节课的笔记和问题一起给模型，让它只根据笔记回答。
      */
     private fun askQuestion() {
@@ -2796,6 +2878,12 @@ class MainActivity : Activity() {
         val keyPoints = currentKeyPoints()
         if (keyPoints.isNotEmpty()) {
             out.append("\n---\n\n").append(KeyPoints.export(keyPoints))
+        }
+        // 译文：翻过的那些，挨着原文列出来
+        val saved = TranslationStore.load(this, videoLink)
+        if (saved.lines.isNotEmpty()) {
+            val rows = Translate.lines(markdown)
+            out.append("\n---\n\n## 译文\n\n").append(Translate.export(rows, saved.lines))
         }
         return out.toString()
     }
