@@ -1,13 +1,16 @@
 package com.anchornotes.app
 
 import android.util.Base64
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
 
 /**
@@ -23,7 +26,27 @@ import org.w3c.dom.Element
 object WebDavClient {
 
     /** 超时：网盘慢一点是常事，别二十秒就放弃。 */
-    private const val TIMEOUT_MS = 30000
+    private const val TIMEOUT_MS = 30000L
+
+    /** 笔记正文都是 Markdown。 */
+    private val MEDIA_MD = "text/markdown; charset=utf-8".toMediaType()
+
+    /**
+     * HTTP 客户端：整个进程共用一个。
+     *
+     * 这里没用 HttpURLConnection，原因很实在：
+     * 它把方法名限死在 OPTIONS/GET/HEAD/POST/PUT/DELETE/TRACE/PATCH 这一串里，
+     * 一设 PROPFIND 就抛 ProtocolException。而 PROPFIND 是 WebDAV 列目录的命根子，
+     * 用它整个同步就是废的——本地测不出来，一上真机就露馅。
+     * OkHttp 不挑方法，PROPFIND、PROPPATCH 这些照样发得出去。
+     */
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     /** 一次请求的结果。 */
     class Result(
@@ -49,28 +72,20 @@ object WebDavClient {
         body: String?,
         headers: Map<String, String> = emptyMap(),
     ): Result {
-        var conn: HttpURLConnection? = null
-        try {
-            conn = URL(url).openConnection() as HttpURLConnection
-            conn.requestMethod = method
-            conn.connectTimeout = TIMEOUT_MS
-            conn.readTimeout = TIMEOUT_MS
-            conn.setRequestProperty("Authorization", basicAuth(config.user, config.password))
-            for ((k, v) in headers) conn.setRequestProperty(k, v)
-            if (body != null) {
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "text/markdown; charset=utf-8")
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        return try {
+            val builder = Request.Builder().url(url)
+            builder.header("Authorization", basicAuth(config.user, config.password))
+            for ((k, v) in headers) builder.header(k, v)
+            if (body == null) {
+                builder.method(method, null)
+            } else {
+                builder.method(method, body.toByteArray(Charsets.UTF_8).toRequestBody(MEDIA_MD))
             }
-            val code = conn.responseCode
-            return Result(code, readText(conn))
+            client.newCall(builder.build()).execute().use { resp ->
+                Result(resp.code, resp.body?.string() ?: "")
+            }
         } catch (t: Throwable) {
-            return Result(-1, t.message ?: "")
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
+            Result(-1, t.message ?: "")
         }
     }
 
@@ -78,20 +93,6 @@ object WebDavClient {
     fun basicAuth(user: String, password: String): String {
         val raw = (user + ":" + password).toByteArray(Charsets.UTF_8)
         return "Basic " + Base64.encodeToString(raw, Base64.NO_WRAP)
-    }
-
-    /** 读回应正文：出错就当没有。 */
-    private fun readText(conn: HttpURLConnection): String {
-        val stream = try {
-            conn.inputStream
-        } catch (_: Throwable) {
-            conn.errorStream
-        } ?: return ""
-        return try {
-            stream.use { it.readBytes().toString(Charsets.UTF_8) }
-        } catch (_: Throwable) {
-            ""
-        }
     }
 
     /** 列目录：PROPFIND。 */
@@ -102,7 +103,19 @@ object WebDavClient {
         val url = WebDavSync.url(config, config.folder.trim().trim('/'))
         val r = request(config, "PROPFIND", url, body, mapOf("Depth" to "1"))
         if (!r.ok()) return emptyList()
-        return parseList(r.body)
+        val out = ArrayList<WebDavSync.RemoteFile>()
+        for (f in parseList(r.body)) {
+            // 服务器回的地址带着它自己那一段路径（/dav/ 之类），
+            // 本地记的是相对路径，这里去掉那一段，两边才对得上。
+            out.add(
+                WebDavSync.RemoteFile(
+                    WebDavSync.relativeToBase(config.baseUrl, f.path),
+                    f.modifiedAt,
+                    f.size,
+                )
+            )
+        }
+        return out
     }
 
     /** 建文件夹：已经存在就当成了。 */

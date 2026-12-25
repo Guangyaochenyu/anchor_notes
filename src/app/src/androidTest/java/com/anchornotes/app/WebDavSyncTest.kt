@@ -189,4 +189,57 @@ class WebDavSyncTest {
         val body = "---\ntitle: 深度学习导论\nsource: https://x\n---\n正文"
         assertEquals("没认出来", "深度学习导论", WebDavSync.titleOf(body))
     }
+
+    /**
+     * 服务器地址自己带的那一段路径。
+     *
+     * 服务器回的地址是完整的一段，像 /dav/锚点笔记/课甲.md，
+     * 前面那截 /dav/ 得去掉，本地记的才是相对路径。
+     */
+    @Test
+    fun 服务器那段路径认得出来() {
+        assertEquals("不对", "dav/", WebDavSync.basePathOf("https://dav.example.com/dav/"))
+        assertEquals("不对", "dav/", WebDavSync.basePathOf("https://dav.example.com/dav"))
+        assertEquals("不对", "dav/子目录/", WebDavSync.basePathOf("https://dav.example.com/dav/子目录"))
+        assertEquals("不对", "", WebDavSync.basePathOf("https://dav.example.com"))
+        assertEquals("不对", "", WebDavSync.basePathOf("https://dav.example.com/"))
+        assertEquals("不对", "", WebDavSync.basePathOf(""))
+    }
+
+    /** 服务器回的是完整地址，要变成本地用的相对路径。 */
+    @Test
+    fun 完整地址变相对路径() {
+        val base = "https://dav.example.com/dav/"
+        assertEquals(
+            "不对",
+            "锚点笔记/课甲.md",
+            WebDavSync.relativeToBase(base, "/dav/锚点笔记/课甲.md")
+        )
+        assertEquals(
+            "不对",
+            "锚点笔记/课甲.md",
+            WebDavSync.relativeToBase(base, "dav/锚点笔记/课甲.md")
+        )
+    }
+
+    /** 服务器回的就是相对地址时，别乱切。 */
+    @Test
+    fun 相对地址原样留着() {
+        val base = "https://dav.example.com/dav/"
+        assertEquals(
+            "被切了",
+            "锚点笔记/课甲.md",
+            WebDavSync.relativeToBase(base, "/锚点笔记/课甲.md")
+        )
+    }
+
+    /** 剥完之后正好跟本地算出来的远端路径一样。 */
+    @Test
+    fun 剥完跟本地路径对得上() {
+        val cfg = config()
+        val base = "https://dav.example.com/dav/"
+        val mine = WebDavSync.remotePath(cfg, "课甲")
+        val theirs = WebDavSync.relativeToBase(base, "/dav/" + mine)
+        assertEquals("对不上", mine, theirs)
+    }
 }

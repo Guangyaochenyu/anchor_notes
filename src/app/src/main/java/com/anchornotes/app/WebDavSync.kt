@@ -104,6 +104,42 @@ object WebDavSync {
         return base + path.trimStart('/')
     }
 
+    /**
+     * 服务器地址自己带的那一段路径：https://dav.jianguoyun.com/dav/ → dav/。
+     *
+     * 服务器回给我们的地址是完整的一段，像 /dav/锚点笔记/课甲.md，
+     * 前面那截 /dav/ 是服务器的落脚点；本地记的是相对路径（锚点笔记/课甲.md），
+     * 两边要能对上，就得把这一截去掉。
+     */
+    fun basePathOf(baseUrl: String): String {
+        val s = baseUrl.trim()
+        if (s.isBlank()) return ""
+        // 去掉协议头和主机名，剩下的才是路径
+        val afterHost = if (s.contains("://")) s.substringAfter("://") else s
+        val slash = afterHost.indexOf('/')
+        if (slash < 0) return ""
+        var p = afterHost.substring(slash + 1).trim()
+        if (p.isEmpty()) return ""
+        if (!p.endsWith("/")) p += "/"
+        return p
+    }
+
+    /**
+     * 服务器回的地址变成本地用的相对路径。
+     *
+     * 带了服务器那一截就剥掉；没带就原样留着——
+     * 有些服务器回的地址就是相对的，不能一律乱切。
+     */
+    fun relativeToBase(baseUrl: String, path: String): String {
+        var p = path.trim()
+        while (p.startsWith("/")) p = p.substring(1)
+        val prefix = basePathOf(baseUrl)
+        if (prefix.isNotEmpty() && p.startsWith(prefix)) {
+            p = p.substring(prefix.length)
+        }
+        return p
+    }
+
     /** 配置有没有问题：返回空串表示没问题，否则是一句人话。 */
     fun validate(config: Config): String {
         val base = config.baseUrl.trim()

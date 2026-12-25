@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -85,5 +86,46 @@ class MainActivityWebDavTest {
         val one = notes.first { it.markdown.contains("正文在这里") }
         assertTrue("没有 front-matter", one.markdown.startsWith("---\n"))
         assertTrue("没有来源", one.markdown.contains("source:"))
+    }
+
+    /**
+     * 跑一轮真同步：本地笔记传上去，远端多出来的收进来。
+     *
+     * 连的是本机那台假 WebDAV 服务器（.tools/FakeDav.java）：
+     * 服务器不在就跳过，不算失败。
+     */
+    @Test
+    fun 跑一轮真同步() {
+        assumeTrue("本机假 WebDAV 没起来，这个用例跳过", serverUp())
+        val act = activity!!
+        val config = WebDavSync.Config("http://127.0.0.1:8081/dav/", "davuser", "davpass", "锚点笔记")
+
+        // 远端放一份本地没有的：模拟另一台设备上写的笔记
+        val remoteLink = "dav-remote-" + System.currentTimeMillis()
+        val path = WebDavSync.remotePath(config, remoteLink)
+        assertTrue("远端那份没放上去", WebDavClient.put(config, path, "---\ntitle: 远端写的\nsource: $remoteLink\n---\n\n远端正文\n"))
+
+        // 本地也放一份：应该被传上去
+        NoteStore.save(context, "dav-local-" + System.currentTimeMillis(), "本地写的", "本地正文")
+
+        val r = act.syncOnce(config)
+        println("[sync] 上传 " + r.uploaded + " 下载 " + r.downloaded + " 收进 " + r.imported)
+        assertTrue("本地笔记该传上去", r.uploaded >= 1)
+        assertTrue("远端多的该收进来", r.imported >= 1)
+        assertTrue("收进来的笔记没在本地", NoteStore.has(context, remoteLink))
+        assertTrue("收进来的正文不对", NoteStore.load(context, remoteLink).contains("远端正文"))
+    }
+
+    /** 假服务器在不在：连个端口，能连上就算在。 */
+    private fun serverUp(): Boolean {
+        return try {
+            val s = java.net.Socket()
+            s.connect(java.net.InetSocketAddress("127.0.0.1", 8081), 2000)
+            s.close()
+            true
+        } catch (t: Throwable) {
+            println("[sync] 假服务器连不上: " + t)
+            false
+        }
     }
 }

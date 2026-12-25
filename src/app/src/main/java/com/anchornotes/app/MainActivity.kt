@@ -2468,30 +2468,67 @@ class MainActivity : Activity() {
         return out
     }
 
+    /**
+     * 一轮同步的账：传上去几份、拿回来几份、收进来几份。
+     */
+    class SyncResult(
+        /** 传上去几份。 */
+        val uploaded: Int,
+        /** 拿回来几份（远端比本地新的）。 */
+        val downloaded: Int,
+        /** 收进来几份（远端有、本地没有的，在别的设备上写的）。 */
+        val imported: Int,
+    )
+
+    /**
+     * 跑一轮同步：先列远端，再传该传的、拿该拿的、把远端多出来的收进来。
+     *
+     * 编排在这儿，网络请求都在 WebDavClient 里。
+     * 拆成能直接调的方法，是为了能单独测这一段——不然就只能点菜单看 toast。
+     */
+    internal fun syncOnce(config: WebDavSync.Config): SyncResult {
+        WebDavClient.ensureFolder(config)
+        val remote = WebDavClient.list(config)
+        val plan = WebDavSync.plan(config, syncLocalNotes(), remote)
+        var uploaded = 0
+        for (u in plan.uploads) {
+            if (WebDavClient.put(config, u.path, u.body)) uploaded++
+        }
+        var downloaded = 0
+        for (d in plan.downloads) {
+            if (saveRemote(config, d.path)) downloaded++
+        }
+        var imported = 0
+        for (r in plan.remoteOnly) {
+            if (saveRemote(config, r.path)) imported++
+        }
+        return SyncResult(uploaded, downloaded, imported)
+    }
+
+    /**
+     * 把远端一份文件读回来存进本地。
+     *
+     * 认得出是哪节课才存：正文里 front-matter 的 source 认不出来，
+     * 说明这文件不是本 App 写的（也许是用户自己放进去的），别乱认。
+     */
+    private fun saveRemote(config: WebDavSync.Config, path: String): Boolean {
+        val r = WebDavClient.get(config, path)
+        if (!r.ok()) return false
+        val link = WebDavSync.linkOf(r.body)
+        if (link.isBlank()) return false
+        val title = WebDavSync.titleOf(r.body)
+        NoteStore.save(applicationContext, link, title, WebDavSync.bodyOf(r.body))
+        return true
+    }
+
     /** 跑一轮同步：先列远端，再传该传的、拿该拿的。 */
     private fun runWebDavSync(config: WebDavSync.Config) {
         showPanel("正在同步…")
         Thread {
             var message = "同步失败"
             try {
-                WebDavClient.ensureFolder(config)
-                val remote = WebDavClient.list(config)
-                val plan = WebDavSync.plan(config, syncLocalNotes(), remote)
-                var uploaded = 0
-                for (u in plan.uploads) {
-                    if (WebDavClient.put(config, u.path, u.body)) uploaded++
-                }
-                var downloaded = 0
-                for (d in plan.downloads) {
-                    val r = WebDavClient.get(config, d.path)
-                    if (!r.ok()) continue
-                    val link = WebDavSync.linkOf(r.body)
-                    if (link.isBlank()) continue
-                    val title = WebDavSync.titleOf(r.body)
-                    NoteStore.save(applicationContext, link, title, WebDavSync.bodyOf(r.body))
-                    downloaded++
-                }
-                message = "上传 " + uploaded + " 份，下载 " + downloaded + " 份"
+                val r = syncOnce(config)
+                message = "上传 " + r.uploaded + " 份，下载 " + r.downloaded + " 份，收进 " + r.imported + " 份"
             } catch (t: Throwable) {
                 message = "同步失败：" + t.message
             }

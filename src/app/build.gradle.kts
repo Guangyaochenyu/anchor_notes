@@ -37,8 +37,8 @@ android {
         applicationId = "com.anchornotes.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.5.5"
+        versionCode = 28
+        versionName = "0.5.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -99,4 +99,7 @@ dependencies {
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.22.0")
     // 删除线：GFM 的一部分，笔记里偶尔要标掉作废的要点
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.22.0")
+    // WebDAV 要发 PROPFIND 这种非常规方法，HttpURLConnection 不认（会抛
+    // ProtocolException），只能用 OkHttp。它不挑方法，列目录才走得通。
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
