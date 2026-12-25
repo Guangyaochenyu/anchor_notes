@@ -2262,6 +2262,18 @@ class MainActivity : Activity() {
                 // 对话框还没关完，不能马上弹下一个
                 mainHandler.post { askQuizCard() }
             }
+            .setNeutralButton("看原文") { _, _ ->
+                val quote = ContextLink.contextOf(card, noteTask.current())
+                if (quote.isBlank()) {
+                    toast("找不到对应的原文")
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("原文")
+                        .setMessage(quote)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .show()
+                }
+            }
             .setNegativeButton("跳过") { _, _ ->
                 quizIndex++
                 mainHandler.post { askQuizCard() }
@@ -2281,7 +2293,11 @@ class MainActivity : Activity() {
                 .show()
             return
         }
-        val labels = wrong.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
+        // 错题后面带上它的原文：答不上来时看一眼就知道当时讲的是什么
+        val quoteMd = noteTask.current()
+        val labels = wrong.map {
+            stampClock(it.atMs) + "  " + it.question + "｜" + (ContextLink.quoteOf(it, quoteMd) ?: "")
+        }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("错的题（点一下跳回那一刻）")
             .setItems(labels) { _, which -> jumpToStamp(wrong[which].atMs) }
@@ -2345,7 +2361,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -2355,10 +2371,30 @@ class MainActivity : Activity() {
                     3 -> showSpeakers()
                     4 -> showDueQuiz()
                     5 -> showKeyPoints()
+                    6 -> showCardsHere()
                     else -> showChapterOutline()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /**
+     * 此刻的题：视频正在讲的这一段，被问过哪些题。
+     *
+     * 这是双向链接的反过来那头：从原文找题。
+     */
+    private fun showCardsHere() {
+        val cards = ContextLink.cardsAt(noteTask.current(), playbackMs)
+        if (cards.isEmpty()) {
+            toast("这一刻还没有对应的题")
+            return
+        }
+        val labels = cards.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("此刻的题")
+            .setItems(labels) { _, which -> jumpToStamp(cards[which].atMs) }
+            .setPositiveButton(android.R.string.ok, null)
             .show()
     }
 
@@ -2736,10 +2772,10 @@ class MainActivity : Activity() {
         if (outline.isNotBlank()) {
             out.append("\n---\n\n## 章节速览\n\n").append(outline)
         }
-        // 自测问答表：拿来自己考自己
+        // 自测问答表：拿来自己考自己，每张卡带上它的原文
         val cards = QuizCards.cards(markdown)
         if (cards.isNotEmpty()) {
-            out.append("\n---\n\n## 自测\n\n").append(QuizCards.export(cards))
+            out.append("\n---\n\n## 自测\n\n").append(ContextLink.export(cards, markdown))
         }
         // 画面页：PPT 和板书一页一页的样子
         val pages = currentSlidePages()
