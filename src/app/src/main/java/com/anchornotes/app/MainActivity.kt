@@ -71,6 +71,9 @@ internal const val SCENE_REF_LIMIT = 30
 /** 自动识别画面的间隔：隔这么久抓一帧做 OCR。 */
 internal const val AUTO_OCR_INTERVAL_MS = 15_000L
 
+/** 挑本机视频文件时用的请求号。 */
+private const val REQ_LOCAL_VIDEO = 4321
+
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 
@@ -285,6 +288,9 @@ class MainActivity : Activity() {
 
     /** 要播的视频链接。随时能换。 */
     private var videoLink = BilibiliVideo.DEFAULT_LINK
+
+    /** 本机视频：从手机里挑过来的，已经复制进自己的目录了。 */
+    private var localVideo: File? = null
 
     // ---------- 复习 ----------
     /** 复习要播的片段：笔记覆盖了视频的哪几段。 */
@@ -904,6 +910,11 @@ class MainActivity : Activity() {
         // 要播哪个视频：上次选的记着
         videoLink = prefs().getString(KEY_VIDEO_LINK, BilibiliVideo.DEFAULT_LINK)
             ?: BilibiliVideo.DEFAULT_LINK
+        // 上次用的是本机视频：文件还在就接着用
+        if (VideoKinds.kindOf(videoLink) == VideoKinds.Kind.本地文件) {
+            val restored = File(videoLink)
+            if (restored.exists() && restored.length() > 0L) localVideo = restored
+        }
         videoBadge.text = shortLink(videoLink)
         // 这个视频以前听过：把存的笔记拿回来
         loadSavedNote()
@@ -1010,6 +1021,9 @@ class MainActivity : Activity() {
 
     /** 查视频信息：标题、时长、多大。 */
     private fun resolveVideo() {
+        // 本机视频不用查：文件就在手里
+        val local = localVideo
+        if (local != null && local.exists() && local.length() > 0L) return
         val link = videoLink
         val video = BilibiliVideo.resolve(link)
         // 查的工夫里链接可能已经换了：这个结果不要了
@@ -1211,6 +1225,9 @@ class MainActivity : Activity() {
 
     /** 缓存里下过的视频：下过就不用再下。 */
     private fun cachedVideo(): File? {
+        // 本机视频自己就是文件：先看它
+        val local = localVideo
+        if (local != null && local.exists() && local.length() > 0L) return local
         val name = cacheName(videoLink)
         if (name.isEmpty()) return null
         val file = File(videoDir(), name)
@@ -1225,6 +1242,8 @@ class MainActivity : Activity() {
 
     /** 链接写成什么样：只留 BV 号那一段。 */
     private fun shortLink(link: String): String {
+        val local = localVideo
+        if (local != null && link == local.absolutePath) return local.name
         val bvid = BilibiliVideo.bvidOf(link)
         return if (bvid.isEmpty()) link else "bilibili.com/video/" + bvid
     }
@@ -1243,23 +1262,196 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 换一个视频。 */
+    /**
+     * 换一个视频：贴链接、贴路径，或者从手机里挑一个文件。
+     */
     private fun askForLink() {
         val input = EditText(this)
         input.setText(videoLink)
         input.setSingleLine(true)
         AlertDialog.Builder(this)
             .setTitle("换一个视频")
-            .setMessage("贴 B 站的视频链接或者 BV 号")
+            .setMessage("贴 B 站链接或者 BV 号；也可以贴本机视频文件的路径")
             .setView(input)
             .setPositiveButton("换") { _, _ ->
-                val link = input.text.toString().trim()
-                if (link.isEmpty()) return@setPositiveButton
-                setVideoLink(link)
-                restartVideo()
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) return@setPositiveButton
+                applyVideoInput(raw)
             }
+            .setNeutralButton("选文件") { _, _ -> pickLocalVideo() }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /**
+     * 用户给了一段东西：先认出来源，再决定怎么办。
+     *
+     * B 站走原来的路；本机文件复制进来直接播；
+     * 认得出来但这版做不了的（比如 YouTube），说清楚为什么，不装懂。
+     *
+     * 返回一个词，给测试看走了哪条路：bili / local / youtube / unknown。
+     */
+    internal fun applyVideoInput(raw: String): String {
+        return when (VideoKinds.kindOf(raw)) {
+            VideoKinds.Kind.B站 -> {
+                localVideo = null
+                setVideoLink(raw)
+                restartVideo()
+                "bili"
+            }
+            VideoKinds.Kind.YouTube -> {
+                toast("这版还不支持 YouTube 链接：把视频存到手机，再用「选文件」导入")
+                "youtube"
+            }
+            VideoKinds.Kind.本地文件 -> {
+                importLocal(File(VideoKinds.localPathOf(raw)))
+                "local"
+            }
+            VideoKinds.Kind.未知 -> {
+                toast("认不出这个来源：只认 B 站链接和本机视频文件")
+                "unknown"
+            }
+        }
+    }
+
+    /** 从手机里挑一个视频文件。 */
+    private fun pickLocalVideo() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "video/*"
+        try {
+            startActivityForResult(intent, REQ_LOCAL_VIDEO)
+        } catch (_: Throwable) {
+            toast("打不开文件管理器")
+        }
+    }
+
+    /** 挑完文件：把它复制进来。 */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_LOCAL_VIDEO) return
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        importLocalUri(uri)
+    }
+
+    /** 导入本机视频：复制在后台做，做完了接上播放器。 */
+    private fun importLocal(source: File) {
+        if (!source.isFile) {
+            toast("找不到这个文件")
+            return
+        }
+        showPanel("正在导入…")
+        Thread {
+            val target = importLocalNow(source)
+            mainHandler.post {
+                if (isDestroyed) return@post
+                if (target == null) {
+                    showPanel("这个文件导不进来", error = true)
+                    return@post
+                }
+                useLocalVideo(target)
+            }
+        }.apply {
+            isDaemon = true
+            name = "local-import"
+            start()
+        }
+    }
+
+    /**
+     * 把本机视频复制进自己的目录：复制成了返回那个文件。
+     *
+     * 复制而不是直接用原路径：手机里的视频随时会被删掉或者挪走，
+     * 复制一份在自己的目录里，这节课的笔记才不会跟着丢。
+     */
+    internal fun importLocalNow(source: File): File? {
+        if (!source.isFile) return null
+        val dir = videoDir()
+        if (!dir.exists()) dir.mkdirs()
+        val target = File(dir, "local-" + VideoKinds.localFileName(source.absolutePath))
+        return if (copyInto(source, target)) target else null
+    }
+
+    /** 本机视频接上：记住它、显示它、开始播。 */
+    private fun useLocalVideo(target: File) {
+        localVideo = target
+        setVideoLink(target.absolutePath)
+        videoBadge.text = target.name
+        videoTitle.text = target.name
+        onVideoReady(target)
+        toast("已导入：" + target.name)
+    }
+
+    /** 从系统给的 Uri 里把文件搬进来。 */
+    private fun importLocalUri(uri: Uri) {
+        showPanel("正在导入…")
+        Thread {
+            val dir = videoDir()
+            if (!dir.exists()) dir.mkdirs()
+            val target = File(dir, "local-" + VideoKinds.localFileName(displayNameOf(uri)))
+            val ok = copyUriInto(uri, target)
+            mainHandler.post {
+                if (isDestroyed) return@post
+                if (!ok) {
+                    showPanel("这个文件导不进来", error = true)
+                    return@post
+                }
+                useLocalVideo(target)
+            }
+        }.apply {
+            isDaemon = true
+            name = "local-import"
+            start()
+        }
+    }
+
+    /** 把一个文件复制到另一个地方：复制成了返回 true。 */
+    private fun copyInto(source: File, target: File): Boolean {
+        return try {
+            source.inputStream().use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output, 1024 * 1024)
+                }
+            }
+            target.length() > 0L
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 从系统给的 Uri 里把文件搬到自己的目录。 */
+    private fun copyUriInto(uri: Uri, target: File): Boolean {
+        return try {
+            val input = contentResolver.openInputStream(uri) ?: return false
+            input.use { ins ->
+                target.outputStream().use { out ->
+                    ins.copyTo(out, 1024 * 1024)
+                }
+            }
+            target.length() > 0L
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 系统给的文件叫什么名。 */
+    private fun displayNameOf(uri: Uri): String {
+        var name: String? = null
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) name = cursor.getString(0)
+            }
+        } catch (_: Throwable) {
+        }
+        if (!name.isNullOrBlank()) return name!!
+        return uri.lastPathSegment ?: "video.mp4"
     }
 
     /** 换视频了：重新查、重新下。 */
@@ -1281,6 +1473,12 @@ class MainActivity : Activity() {
         }
         videoTitle.text = ""
         videoBadge.text = shortLink(videoLink)
+        // 本机视频不用查：文件就在手里
+        val local = localVideo
+        if (local != null && local.exists() && local.length() > 0L) {
+            onVideoReady(local)
+            return
+        }
         showPanel("正在查视频信息…")
         Thread { resolveVideo() }.apply {
             isDaemon = true
@@ -2899,7 +3097,12 @@ class MainActivity : Activity() {
     private fun setVideoLink(link: String) {
         // 分 P 的链接统一成带 p 的样子：不带 p 和 p=1 是同一集，
         // 存成两份笔记就等于同一节课有两份，复习时对不上
-        val normalized = PartIndex.withPart(link, PartIndex.partOf(link).page)
+        // 本机视频是路径：路径后面拼上 ?p=1 文件就找不到了
+        val normalized = if (VideoKinds.kindOf(link) == VideoKinds.Kind.本地文件) {
+            link
+        } else {
+            PartIndex.withPart(link, PartIndex.partOf(link).page)
+        }
         if (normalized == videoLink) return
         videoLink = normalized
         prefs().edit().putString(KEY_VIDEO_LINK, normalized).apply()
