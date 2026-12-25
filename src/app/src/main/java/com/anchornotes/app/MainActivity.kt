@@ -2187,6 +2187,74 @@ class MainActivity : Activity() {
         if (note >= 0) showPage(note)
     }
 
+    /**
+     * 口语书面化：把口语稿改成读得下去的书面语。
+     *
+     * 原文先备份再改：改坏了还能找回来。
+     */
+    private fun showPolishMenu() {
+        val raw = noteTask.current()
+        if (raw.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        val stats = SpokenPolish.analyze(raw)
+        val message = if (stats.summary() == "没改出东西来") {
+            "这节课的笔记已经很规整了，没什么好改的。"
+        } else {
+            stats.summary() + "。\n\n改写前会先把原文备份到 backup/，改坏了还能找回来。"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("口语书面化")
+            .setMessage(message)
+            .setPositiveButton("改写") { _, _ -> applyPolish() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 现在的笔记书面化之后是什么样：给界面用。 */
+    internal fun polishPreview(): String {
+        val raw = noteTask.current()
+        if (raw.isBlank()) return ""
+        return SpokenPolish.polish(raw)
+    }
+
+    /**
+     * 真的改写：先备份，再落到笔记里。改成了返回 true。
+     */
+    internal fun applyPolish(): Boolean {
+        val raw = noteTask.current()
+        if (raw.isBlank()) return false
+        val polished = SpokenPolish.polish(raw)
+        if (polished == raw) {
+            toast("没改出东西来")
+            return false
+        }
+        // 笔记页是 WebView，只能在主线程上动：别的线程调进来就转一手
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { if (!isDestroyed) applyPolishOnMain(raw, polished) }
+            return true
+        }
+        applyPolishOnMain(raw, polished)
+        return true
+    }
+
+    /** 改写落进笔记：先备份，再改正文、重画页面。 */
+    private fun applyPolishOnMain(raw: String, polished: String) {
+        try {
+            val dir = File(filesDir, "backup").apply { mkdirs() }
+            File(dir, "note-" + System.currentTimeMillis() + ".md").writeText(raw)
+        } catch (t: Throwable) {
+            Log.w(TAG, "备份失败：" + t.message)
+        }
+        if (videoLink.isNotBlank()) {
+            NoteStore.save(this, videoLink, videoTitle.text.toString(), polished)
+        }
+        noteTask.restore(polished)
+        renderNote(polished)
+        toast("已改成书面语，原文备份在 backup/")
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3499,7 +3567,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3515,6 +3583,7 @@ class MainActivity : Activity() {
                     9 -> showAutoTidyMenu()
                     10 -> startPodcast()
                     11 -> showLibrary()
+                    12 -> showPolishMenu()
                     else -> showChapterOutline()
                 }
             }
