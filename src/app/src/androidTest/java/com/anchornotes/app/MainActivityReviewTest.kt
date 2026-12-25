@@ -117,6 +117,9 @@ class MainActivityReviewTest {
         assertEquals("重听", button.text.toString())
         click(button)
         assertEquals("停重听", button.text.toString())
+        // 复习按钮不能也写成「停重听」：两个按钮一样，用户分不清谁是谁
+        val replay = act.findViewById<TextView>(R.id.note_replay)
+        assertEquals("重听中", replay.text.toString())
     }
 
     /** 点书签：弹出书签清单。 */

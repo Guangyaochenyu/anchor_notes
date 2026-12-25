@@ -1991,7 +1991,8 @@ class MainActivity : Activity() {
             val segment = replaySegments.getOrNull(replayIndex)
             val clock = if (segment == null) "" else " " + stampClock(segment.startMs)
             replayButton.text = if (loopMode) {
-                "停重听"
+                // 重听的时候，两个按钮不能都写「停重听」：用户分不清谁是谁
+                "重听中"
             } else {
                 "停下 " + (replayIndex + 1) + "/" + replaySegments.size + clock
             }
