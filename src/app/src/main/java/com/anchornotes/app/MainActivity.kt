@@ -2506,6 +2506,49 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 学习报告：学过多少、复习了多少、有没有坚持下来。
+     *
+     * 对标 Readwise Mastery：坚持本身是有价值的，
+     * 所以这里不只给数字，还给最近这些天每天复习了几张。
+     */
+    private fun showStudyReport() {
+        val report = currentStudyReport()
+        val text = TextView(this)
+        val now = System.currentTimeMillis()
+        val sb = StringBuilder()
+        sb.append(report.summary()).append("\n").append("\n")
+        sb.append("新卡 ").append(report.fresh).append(" 张，在学 ").append(report.learning)
+            .append(" 张，掌握 ").append(report.mastered).append(" 张")
+        sb.append("（掌握度 ").append(report.masteredRatio()).append("%）").append("\n").append("\n")
+        sb.append("最近 ").append(report.days.size).append(" 天：").append("\n")
+        val bars = StudyStats.bars(report.days)
+        for (i in bars.indices) {
+            sb.append(StudyStats.dayLabel(report.days[i].dayStart, now)).append("  ")
+            sb.append(bars[i]).append("  ").append(report.days[i].reviewed).append("\n")
+        }
+        text.text = sb.toString()
+        text.setPadding(56, 40, 56, 24)
+        AlertDialog.Builder(this)
+            .setTitle("学习报告")
+            .setView(text)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /** 现在的学习报告：给界面和测试用。 */
+    internal fun currentStudyReport(): StudyStats.Report {
+        val entries = NoteStore.list(this)
+        var chars = 0
+        val cards = ArrayList<SrsScheduler.Card>()
+        for (e in entries) {
+            chars += e.chars
+            if (e.link.isBlank()) continue
+            cards.addAll(QuizState.load(this, e.link).list)
+        }
+        return StudyStats.report(entries.size, chars, cards, System.currentTimeMillis())
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3824,7 +3867,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian", "WebDAV 同步")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian", "WebDAV 同步", "学习报告")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3843,6 +3886,7 @@ class MainActivity : Activity() {
                     12 -> showPolishMenu()
                     13 -> showVaultExport()
                     14 -> showWebDavMenu()
+                    15 -> showStudyReport()
                     else -> showChapterOutline()
                 }
             }
