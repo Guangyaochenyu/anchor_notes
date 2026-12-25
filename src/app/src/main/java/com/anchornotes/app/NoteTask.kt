@@ -50,8 +50,10 @@ class NoteTask(
      */
     fun restore(markdown: String) {
         if (markdown.isBlank()) return
-        this.markdown = markdown
-        onNote(markdown)
+        // 给模型看的是干净的那份：别把时间戳标签喂给模型
+        this.markdown = NoteReplays.plain(markdown)
+        this.stamped = markdown
+        onNote(this.stamped)
     }
 
     /**
@@ -73,6 +75,7 @@ class NoteTask(
      */
     fun clear() {
         markdown = ""
+        stamped = ""
         resetProgress()
         onNote("")
     }
@@ -89,12 +92,20 @@ class NoteTask(
         lastAt = 0L
     }
 
-    /** 现在这份笔记。 */
+    /** 现在这份笔记（干净的）：给模型看的那份，不带时间戳标签。 */
     @Volatile
     private var markdown = ""
 
-    /** 现在这份笔记。 */
-    fun current(): String = markdown
+    /** 现在这份笔记（打好时间戳的）：给页面看、给复习用。 */
+    @Volatile
+    private var stamped = ""
+
+    /**
+     * 现在这份笔记。
+     *
+     * 拿的是打好时间戳的那份：复习、书签、导出都靠它抽片段。
+     */
+    fun current(): String = stamped
 
     /**
      * 把笔记发出去：每一段标上它来自视频的哪一刻，顺带报一下用到了哪些时间段。
@@ -102,11 +113,15 @@ class NoteTask(
     private fun publish() {
         val line = timeline
         if (line == null) {
-            onNote(markdown)
+            stamped = markdown
+            onNote(stamped)
             return
         }
         val result = NoteStamps.stamp(markdown, line.snapshot())
-        onNote(result.markdown)
+        // 打好时间戳的那份才是现在这份笔记：
+        // 页面显示它、存盘存它，复习和书签也从它抽片段。
+        stamped = result.markdown
+        onNote(stamped)
         onDensity(result.density)
     }
 
