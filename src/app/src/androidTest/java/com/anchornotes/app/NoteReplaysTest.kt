@@ -88,4 +88,21 @@ class NoteReplaysTest {
         // 还没到第一条，就没什么可看的
         assertTrue(NoteReplays.currentAt(md, 500L) == null)
     }
+
+    /**
+     * 看到那一刻，落在第几段。
+     *
+     * 按时间算，不按段号：笔记每更新一次，分段就可能变，
+     * 段号对不上，「接着上次」就会指错地方。
+     */
+    @Test
+    fun 按时间找段() {
+        val md = "- 甲 " + stamp(1000L, 1000L) + "\n- 乙 " + stamp(5000L, 9000L)
+        val segs = NoteReplays.segments(md)
+        assertEquals(2, segs.size)
+        assertEquals(0, NoteReplays.segmentAt(segs, 0L))
+        assertEquals(0, NoteReplays.segmentAt(segs, 3000L))
+        assertEquals(1, NoteReplays.segmentAt(segs, 5000L))
+        assertEquals(1, NoteReplays.segmentAt(segs, 9000L))
+    }
 }

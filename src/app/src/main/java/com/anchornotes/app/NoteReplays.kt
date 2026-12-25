@@ -57,6 +57,21 @@ object NoteReplays {
         return out
     }
 
+    /**
+     * 看到 [ms] 这一刻，落在第几段。
+     *
+     * 按时间找，不按段号：笔记每更新一次，分段就可能变，
+     * 段号对不上，「接着上次」就会指错地方。
+     */
+    fun segmentAt(segments: List<Segment>, ms: Long): Int {
+        if (ms <= 0 || segments.isEmpty()) return 0
+        var index = 0
+        for (i in segments.indices) {
+            if (segments[i].startMs <= ms) index = i
+        }
+        return index
+    }
+
     /** 一个单点的时间戳默认按这么长算。 */
     private const val DEFAULT_SPAN_MS = 8_000L
 

@@ -263,6 +263,9 @@ class MainActivity : Activity() {
     /** 笔记一共分成几段：按钮上要显示「第几段/共几段」。 */
     private var segmentCount = 0
 
+    /** 现在这份笔记分成的片段：复习、重听都按它走。 */
+    private var noteSegments: List<NoteReplays.Segment> = emptyList()
+
     /** 笔记页标题行现在显示的状态。 */
     private var noteStatusText = ""
 
@@ -1591,7 +1594,8 @@ class MainActivity : Activity() {
     private fun renderNote(markdown: String) {
         pendingNoteHtml = HtmlRender.html(markdown)
         // 笔记一改，能分成几段也跟着变：按钮上要显示这个数
-        segmentCount = NoteReplays.segments(markdown).size
+        noteSegments = NoteReplays.segments(markdown)
+        segmentCount = noteSegments.size
         updateReplayButton()
         flushNote()
     }
@@ -1950,7 +1954,7 @@ class MainActivity : Activity() {
      * 中间没笔记的地方直接跳过去，只留下真正讲过的内容。
      */
     private fun startReplay() {
-        val segments = NoteReplays.segments(noteTask.current())
+        val segments = noteSegments
         if (segments.isEmpty()) {
             toast("笔记里还没有时间戳，先听一会儿")
             return
@@ -1958,12 +1962,10 @@ class MainActivity : Activity() {
         replaySegments = segments
         segmentCount = segments.size
         loopMode = false
-        // 上次复习到哪儿，就从那儿接着看
-        var index = reviewState.segment
-        if (index !in segments.indices) index = 0
-        replayIndex = index
+        // 上次看到的那一刻，就从那儿接着看
+        replayIndex = NoteReplays.segmentAt(segments, reviewState.progressMs)
         replaying = true
-        seekTo(segments[index].startMs.toInt())
+        seekTo(segments[replayIndex].startMs.toInt())
         startPlayback(transcribe = false)
         updateReplayButton()
     }
@@ -1994,7 +1996,8 @@ class MainActivity : Activity() {
                 "停下 " + (replayIndex + 1) + "/" + replaySegments.size + clock
             }
         } else if (reviewState.progressMs > 0 && segmentCount > 0) {
-            val index = reviewState.segment.coerceIn(0, segmentCount - 1)
+            // 按时间算第几段：笔记一更新，段数就变了，段号靠不住
+            val index = NoteReplays.segmentAt(noteSegments, reviewState.progressMs)
             replayButton.text = "继续 " + (index + 1) + "/" + segmentCount
         } else {
             replayButton.text = getString(R.string.note_replay)
@@ -2020,7 +2023,7 @@ class MainActivity : Activity() {
             updateReplayButton()
             return
         }
-        val segments = NoteReplays.segments(noteTask.current())
+        val segments = noteSegments
         if (segments.isEmpty()) {
             toast("笔记里还没有时间戳，先听一会儿")
             return
@@ -2107,7 +2110,7 @@ class MainActivity : Activity() {
     private fun saveNote(markdown: String) {
         if (markdown.isBlank()) return
         val link = videoLink
-        val title = VideoLoader.title
+        val title = VideoLoader.title.ifBlank { videoInfo?.title ?: "" }
         Thread {
             NoteStore.save(applicationContext, link, title, markdown)
         }.apply {
@@ -2135,10 +2138,12 @@ class MainActivity : Activity() {
             toast("还没有笔记")
             return
         }
-        val title = VideoLoader.title.ifBlank { "课堂笔记" }
+        val title = VideoLoader.title.ifBlank { videoInfo?.title ?: "" }.ifBlank { "课堂笔记" }
         val text = exportText(title, markdown)
         val dir = File(filesDir, "exports").apply { mkdirs() }
-        val file = File(dir, safeFileName(title) + ".md")
+        // 文件名带上视频的记号：好几节课都叫「课堂笔记」，会互相覆盖
+        val name = safeFileName(title) + "-" + NoteStore.keyOf(videoLink).take(6) + ".md"
+        val file = File(dir, name)
         try {
             file.writeText(text)
         } catch (t: Throwable) {
