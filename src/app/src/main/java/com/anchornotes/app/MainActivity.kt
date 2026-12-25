@@ -45,6 +45,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.SeekBar
@@ -313,6 +314,13 @@ class MainActivity : Activity() {
 
     /** 正在拍的那张照片：拍完才知道写到哪儿了。 */
     private var pendingScanFile: File? = null
+
+    /** 专注模式：现在的版面和笔记区露哪几块。 */
+    private var focusState: FocusMode.State = FocusMode.initialState()
+
+    /** 专注模式改过的版面参数：退出来时要还原。 */
+    private var focusBoxParams: LinearLayout.LayoutParams? = null
+    private var focusAreaParams: LinearLayout.LayoutParams? = null
 
     /** 导入进来的文档（PDF、幻灯片、图片）：认出来的字就是这节课的笔记。 */
     private var importedPages: List<String> = emptyList()
@@ -710,6 +718,15 @@ class MainActivity : Activity() {
      */
     private fun showPage(index: Int) {
         currentPage = index
+        // 专注模式里只留笔记那一页：来回切页签会把分屏弄乱
+        if (focusState.on && focusState.layout != FocusMode.Layout.普通) {
+            val note = pages.indexOfFirst { it.id == R.id.page_note }
+            if (note >= 0) {
+                for (page in pages) page.visibility = View.GONE
+                pages[note].visibility = View.VISIBLE
+                return
+            }
+        }
         for (i in pages.indices) {
             val current = i == index
             pages[i].visibility = if (current) View.VISIBLE else View.GONE
@@ -1692,6 +1709,121 @@ class MainActivity : Activity() {
             Log.w(TAG, "扫描件导出失败：" + t.message)
             false
         }
+    }
+
+    /**
+     * 专注模式：挑一种版面。
+     *
+     * 上下：视频在上、笔记在下；左右：视频在左、笔记在右；纯笔记：只留笔记。
+     * 退出去就回到原来的页签。
+     */
+    private fun showFocusMenu() {
+        val options = arrayOf("上下分屏", "左右分屏", "纯笔记", "退出专注")
+        AlertDialog.Builder(this)
+            .setTitle("专注模式")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> setFocusLayout(FocusMode.Layout.上下)
+                    1 -> setFocusLayout(FocusMode.Layout.左右)
+                    2 -> setFocusLayout(FocusMode.Layout.纯笔记)
+                    else -> setFocusLayout(FocusMode.Layout.普通)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 切一种版面：状态记下来，界面照着摆。 */
+    internal fun setFocusLayout(layout: FocusMode.Layout) {
+        focusState = FocusMode.State(
+            on = layout != FocusMode.Layout.普通,
+            layout = layout,
+            blocks = focusState.blocks,
+        )
+        // 视图只能在主线程上动：别的线程调进来就转一手，免得踩 CalledFromWrongThread
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyFocusLayout(layout)
+        } else {
+            mainHandler.post { if (!isDestroyed) applyFocusLayout(layout) }
+        }
+    }
+
+    /** 现在的专注版面：给界面用。 */
+    internal fun focusLayout(): FocusMode.Layout = focusState.layout
+
+    /** 专注模式摆界面：视频和笔记一屏，别的都收起来。 */
+    private fun applyFocusLayout(layout: FocusMode.Layout) {
+        val box = findViewById<View>(R.id.video_box)
+        val area = findViewById<View>(R.id.transcript_area)
+        val boxParams = box.layoutParams as? LinearLayout.LayoutParams
+        val areaParams = area.layoutParams as? LinearLayout.LayoutParams
+        if (focusBoxParams == null && boxParams != null) focusBoxParams = boxParams
+        if (focusAreaParams == null && areaParams != null) focusAreaParams = areaParams
+        when (layout) {
+            FocusMode.Layout.左右 -> {
+                rootLayout.orientation = LinearLayout.HORIZONTAL
+                hideFocusExtras(true)
+                if (boxParams != null) {
+                    boxParams.width = 0
+                    boxParams.height = LinearLayout.LayoutParams.MATCH_PARENT
+                    boxParams.weight = 1f
+                    box.layoutParams = boxParams
+                }
+                if (areaParams != null) {
+                    areaParams.width = 0
+                    areaParams.height = LinearLayout.LayoutParams.MATCH_PARENT
+                    areaParams.weight = 1f
+                    area.layoutParams = areaParams
+                }
+            }
+            FocusMode.Layout.纯笔记 -> {
+                rootLayout.orientation = LinearLayout.VERTICAL
+                hideFocusExtras(false)
+                restoreFocusSize()
+                box.visibility = View.GONE
+                area.visibility = View.VISIBLE
+            }
+            FocusMode.Layout.上下 -> {
+                rootLayout.orientation = LinearLayout.VERTICAL
+                hideFocusExtras(false)
+                restoreFocusSize()
+                box.visibility = View.VISIBLE
+                area.visibility = View.VISIBLE
+            }
+            FocusMode.Layout.普通 -> {
+                rootLayout.orientation = LinearLayout.VERTICAL
+                hideFocusExtras(false)
+                restoreFocusSize()
+                box.visibility = View.VISIBLE
+                area.visibility = View.VISIBLE
+            }
+        }
+        // 专注的时候只留笔记那一页
+        if (layout != FocusMode.Layout.普通) {
+            for (page in pages) page.visibility = View.GONE
+            val note = pages.indexOfFirst { it.id == R.id.page_note }
+            if (note >= 0) pages[note].visibility = View.VISIBLE
+        } else {
+            showPage(currentPage)
+        }
+        rootLayout.requestLayout()
+    }
+
+    /** 左右分屏的时候，视频那一栏以外的东西都收起来。 */
+    private fun hideFocusExtras(hidden: Boolean) {
+        val ids = intArrayOf(R.id.top_spacer, R.id.video_seek, R.id.note_curve)
+        for (id in ids) {
+            val view = findViewById<View>(id) ?: continue
+            view.visibility = if (hidden) View.GONE else View.VISIBLE
+        }
+    }
+
+    /** 还原视频和文字区原来的大小。 */
+    private fun restoreFocusSize() {
+        val box = findViewById<View>(R.id.video_box)
+        val area = findViewById<View>(R.id.transcript_area)
+        focusBoxParams?.let { box.layoutParams = it }
+        focusAreaParams?.let { area.layoutParams = it }
     }
 
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
@@ -3006,7 +3138,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3017,6 +3149,7 @@ class MainActivity : Activity() {
                     4 -> showDueQuiz()
                     5 -> showKeyPoints()
                     6 -> showCardsHere()
+                    7 -> showFocusMenu()
                     else -> showChapterOutline()
                 }
             }
