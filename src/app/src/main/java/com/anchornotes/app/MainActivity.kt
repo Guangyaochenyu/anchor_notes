@@ -2136,6 +2136,57 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 课库：所有笔记摆在一起，跨课搜。
+     *
+     * 对标 Notelec 的「知识库」：不用一节课一节课点开，
+     * 直接搜「Transformer」，哪节课讲过就跳哪节课。
+     */
+    private fun showLibrary() {
+        val input = EditText(this)
+        input.hint = "找哪节课讲的"
+        input.setSingleLine(true)
+        AlertDialog.Builder(this)
+            .setTitle("课库搜索")
+            .setView(input)
+            .setPositiveButton("找") { _, _ -> searchLibrary(input.text.toString()) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 跨课搜索：命中的按得分排。 */
+    internal fun searchLibraryHits(query: String): List<LibraryIndex.Hit> {
+        val notes = ArrayList<LibraryIndex.Note>()
+        for (entry in libraryNotes()) {
+            notes.add(LibraryIndex.Note(entry.link, entry.title, entry.markdown, entry.updatedAt))
+        }
+        return LibraryIndex.search(LibraryIndex.build(notes), query, 20)
+    }
+
+    /** 搜索结果摆出来：点一下跳到那节课。 */
+    private fun searchLibrary(query: String) {
+        val hits = searchLibraryHits(query)
+        if (hits.isEmpty()) {
+            toast("没找到")
+            return
+        }
+        val labels = hits.map { it.title + "　" + it.snippet }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("找到 " + hits.size + " 条")
+            .setItems(labels) { _, which -> openLibraryNote(hits[which].link) }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /** 打开搜索结果里的那节课：切链接、恢复笔记、翻到笔记页。 */
+    private fun openLibraryNote(link: String) {
+        if (link.isBlank()) return
+        setVideoLink(link)
+        loadSavedNote()
+        val note = pages.indexOfFirst { it.id == R.id.page_note }
+        if (note >= 0) showPage(note)
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3448,7 +3499,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3463,6 +3514,7 @@ class MainActivity : Activity() {
                     8 -> showSyncMenu()
                     9 -> showAutoTidyMenu()
                     10 -> startPodcast()
+                    11 -> showLibrary()
                     else -> showChapterOutline()
                 }
             }
