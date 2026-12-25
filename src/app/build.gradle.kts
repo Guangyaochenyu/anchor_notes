@@ -37,8 +37,8 @@ android {
         applicationId = "com.anchornotes.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.3.1"
+        versionCode = 10
+        versionName = "0.2.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

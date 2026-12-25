@@ -62,6 +62,9 @@ internal const val KEY_VIDEO_LINK = "video_link"
 /** 上次用的播放速度。 */
 internal const val KEY_SPEED = "playback_speed"
 
+/** 送去问模型的笔记正文，最多这么多字：再多模型也读不完，还慢。 */
+internal const val ASK_CONTEXT_CHARS = 6000
+
 /** 课件画面上的文字最多带多少条进校对请求：太多会淹没提示词。 */
 internal const val SCENE_REF_LIMIT = 30
 
@@ -2288,7 +2291,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -2297,10 +2300,33 @@ class MainActivity : Activity() {
                     2 -> showMindMap()
                     3 -> showSpeakers()
                     4 -> showDueQuiz()
+                    5 -> showKeyPoints()
                     else -> showChapterOutline()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 要点清单：关键词、待办、重点都在这儿，点一下跳到那一刻。 */
+    private fun showKeyPoints() {
+        val items = currentKeyPoints()
+        if (items.isEmpty()) {
+            toast("还没挑出要点")
+            return
+        }
+        val labels = items.map { item ->
+            val kind = when (item.kind) {
+                KeyPoints.Kind.关键词 -> "词"
+                KeyPoints.Kind.待办 -> "待办"
+                KeyPoints.Kind.重点 -> "重点"
+            }
+            stampClock(item.atMs) + "  [" + kind + "] " + item.text
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("要点清单")
+            .setItems(labels) { _, which -> jumpToStamp(items[which].atMs) }
+            .setPositiveButton(android.R.string.ok, null)
             .show()
     }
 
@@ -2393,6 +2419,9 @@ class MainActivity : Activity() {
     /** 这一课谁在讲：按停顿和交替推出来的。 */
     internal fun currentSpeakers(): List<Speakers.SpeakerTurn> =
         Speakers.diarize(Speakers.utterances(timeline.snapshot().units))
+
+    /** 这一课的关键词、待办、重点：最该记的三样东西。 */
+    internal fun currentKeyPoints(): List<KeyPoints.Item> = KeyPoints.items(noteTask.current())
 
     /** 章节速览：每章一句话，扫一眼就知道这节课讲了什么。 */
     private fun showChapterOutline() {
@@ -2662,6 +2691,11 @@ class MainActivity : Activity() {
         val turns = currentSpeakers()
         if (turns.isNotEmpty()) {
             out.append("\n---\n\n## 说话人\n\n").append(Speakers.export(turns))
+        }
+        // 关键词、待办、重点：这一节课最该记的三样东西
+        val keyPoints = currentKeyPoints()
+        if (keyPoints.isNotEmpty()) {
+            out.append("\n---\n\n").append(KeyPoints.export(keyPoints))
         }
         return out.toString()
     }
