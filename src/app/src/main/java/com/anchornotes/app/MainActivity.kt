@@ -114,6 +114,30 @@ class MainActivity : Activity() {
     /** 书签按钮：记下此刻，或翻出以前记过的。 */
     private lateinit var markButton: TextView
 
+    /** 自测按钮：从笔记抽问答卡，答错能跳回那一刻。 */
+    private lateinit var quizButton: TextView
+
+    /** 这一轮自测的卡片。 */
+    private var quizCards: List<QuizCards.Card> = emptyList()
+
+    /** 自测答到第几题。 */
+    private var quizIndex = 0
+
+    /** 这一轮自测的作答：卡号对作答。 */
+    private val quizAnswers = HashMap<String, String>()
+
+    /** 认出过的画面：一帧一次，攒起来能归并成一页一页。 */
+    private val slideFrames = java.util.Collections.synchronizedList(ArrayList<SlidePages.Frame>())
+
+    /** 自测卡片的状态：每张卡记得多牢、下次什么时候该复习。 */
+    private var quizState = QuizState.Cards()
+
+    /** 结构按钮：把这节课的几种整理放在一起选。 */
+    private lateinit var structureButton: TextView
+
+    /** 章节按钮：按时间把笔记分成几章。 */
+    private lateinit var chapterButton: TextView
+
     /** 导出按钮：把笔记存成文件并分享。 */
     private lateinit var exportButton: TextView
 
@@ -397,12 +421,18 @@ class MainActivity : Activity() {
         replayButton = findViewById(R.id.note_replay)
         repeatButton = findViewById(R.id.note_repeat)
         markButton = findViewById(R.id.note_marks)
+        chapterButton = findViewById(R.id.note_chapters)
+        structureButton = findViewById(R.id.note_structure)
+        quizButton = findViewById(R.id.note_quiz)
         exportButton = findViewById(R.id.note_export)
         replayButton.setOnClickListener {
             if (replaying) stopReplay() else startReplay()
         }
         repeatButton.setOnClickListener { toggleRepeat() }
         markButton.setOnClickListener { showMarks() }
+        chapterButton.setOnClickListener { showChapters() }
+        structureButton.setOnClickListener { showStructure() }
+        quizButton.setOnClickListener { startQuiz() }
         exportButton.setOnClickListener { exportNote() }
         showPage(0)
 
@@ -725,6 +755,16 @@ class MainActivity : Activity() {
                     val stampMs = playbackMs
                     for (line in result.lines) {
                         timeline.recordOcr(line.text, stampMs, line.board)
+                    }
+                    // 画面内容：一次识别算一帧，一页 PPT 的几行要合成一帧，
+                    // 拆成几行会让这一页被切成好几页
+                    val boardText = result.lines.filter { it.board }.joinToString(" ") { it.text }
+                    val sceneText = result.lines.filter { !it.board }.joinToString(" ") { it.text }
+                    if (boardText.isNotBlank()) {
+                        slideFrames.add(SlidePages.Frame(stampMs, boardText, true))
+                    }
+                    if (sceneText.isNotBlank()) {
+                        slideFrames.add(SlidePages.Frame(stampMs, sceneText, false))
                     }
                     for (url in imageUrls) {
                         timeline.recordImage(url, stampMs)
@@ -2140,6 +2180,234 @@ class MainActivity : Activity() {
         builder.show()
     }
 
+    /**
+     * 自测：从笔记里抽出问答卡，一题一题问过去。
+     *
+     * 答错了不是就完了：错题清单里每一条都带着那一刻，
+     * 点一下就跳回视频里那一段，回忆不起来就看一眼。
+     */
+    internal fun startQuiz() {
+        val cards = QuizCards.cards(noteTask.current())
+        if (cards.isEmpty()) {
+            toast("这节课还没抽得出题目")
+            return
+        }
+        quizCards = cards
+        quizIndex = 0
+        quizAnswers.clear()
+        // 这节课练过什么：记着，才能算下次该什么时候再见它
+        quizState = QuizState.load(this, videoLink)
+        askQuizCard()
+    }
+
+    /**
+     * 记下这一题的评分：答对就往后推，答错就早点再见。
+     */
+    private fun recordQuizRating(card: QuizCards.Card, rating: Int) {
+        val now = System.currentTimeMillis()
+        val old = QuizState.find(quizState, card.id)
+        val base = old ?: SrsScheduler.fromQuiz(card, now)
+        quizState = QuizState.put(this, videoLink, SrsScheduler.schedule(base, rating, now))
+    }
+
+    /** 今天该复习的卡：到期的按先后排。 */
+    internal fun dueQuizCards(): List<SrsScheduler.Card> {
+        quizState = QuizState.load(this, videoLink)
+        return SrsScheduler.due(quizState.list, System.currentTimeMillis())
+    }
+
+    /** 自测现在问的是哪张卡：界面和测试都要看它。 */
+    internal fun currentQuizCard(): QuizCards.Card? = quizCards.getOrNull(quizIndex)
+
+    /** 答一题：记下作答和评分，界面和测试共用。 */
+    internal fun answerQuizCard(text: String) {
+        val card = quizCards.getOrNull(quizIndex) ?: return
+        quizAnswers[card.id] = text
+        if (QuizCards.isCorrect(card, text)) {
+            recordQuizRating(card, SrsScheduler.GOOD)
+        } else {
+            recordQuizRating(card, SrsScheduler.AGAIN)
+        }
+    }
+
+    /** 问一题。 */
+    private fun askQuizCard() {
+        val card = quizCards.getOrNull(quizIndex)
+        if (card == null) {
+            finishQuiz()
+            return
+        }
+        val input = android.widget.EditText(this)
+        val builder = AlertDialog.Builder(this)
+            .setTitle("第 " + (quizIndex + 1) + " / " + quizCards.size + " 题")
+            .setMessage(card.question + "\n\n（" + card.kind + "）")
+            .setView(input)
+            .setPositiveButton("作答") { _, _ ->
+                val text = input.text.toString()
+                if (QuizCards.isCorrect(card, text)) {
+                    toast("答对了")
+                } else {
+                    toast("答错了：回头能跳回那一刻")
+                }
+                answerQuizCard(text)
+                quizIndex++
+                // 对话框还没关完，不能马上弹下一个
+                mainHandler.post { askQuizCard() }
+            }
+            .setNegativeButton("跳过") { _, _ ->
+                quizIndex++
+                mainHandler.post { askQuizCard() }
+            }
+            .setCancelable(false)
+        builder.show()
+    }
+
+    /** 自测结束：错的题列出来，点一下跳回那一刻。 */
+    private fun finishQuiz() {
+        val wrong = QuizCards.wrongOf(quizCards, quizAnswers)
+        if (wrong.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("自测结束")
+                .setMessage("没有错的题。")
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val labels = wrong.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("错的题（点一下跳回那一刻）")
+            .setItems(labels) { _, which -> jumpToStamp(wrong[which].atMs) }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /**
+     * 结构：把这节课的几种整理放在一起选。
+     *
+     * 章节、画面页、思维导图、说话人——四样都是「同一节课的另一种看法」，
+     * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
+     */
+    private fun showStructure() {
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习")
+        AlertDialog.Builder(this)
+            .setTitle(R.string.note_structure)
+            .setItems(options) { _, which ->
+                when (which) {
+                    1 -> showSlidePages()
+                    2 -> showMindMap()
+                    3 -> showSpeakers()
+                    4 -> showDueQuiz()
+                    else -> showChapterOutline()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 今日复习：到期的卡，点一下跳回那一刻。 */
+    private fun showDueQuiz() {
+        val cards = dueQuizCards()
+        if (cards.isEmpty()) {
+            toast("今天没有该复习的卡")
+            return
+        }
+        val labels = cards.map { stampClock(it.atMs) + "  " + it.question }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("今天该复习的")
+            .setItems(labels) { _, which -> jumpToStamp(cards[which].atMs) }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /** 画面页：PPT 和板书一页一页的样子，点一下跳到那一页。 */
+    private fun showSlidePages() {
+        val pages = currentSlidePages()
+        if (pages.isEmpty()) {
+            toast("还没有认出画面")
+            return
+        }
+        val labels = pages.map { stampClock(it.startMs) + "  " + SlidePages.summary(it) }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("画面页")
+            .setItems(labels) { _, which -> jumpToStamp(pages[which].startMs) }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /** 思维导图：笔记的骨架。 */
+    private fun showMindMap() {
+        val text = MindMap.indent(currentMindMap())
+        if (text.isBlank()) {
+            toast("还没有能画的骨架")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("思维导图")
+            .setMessage(text)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /** 说话人：这一课谁在讲。 */
+    private fun showSpeakers() {
+        val turns = currentSpeakers()
+        if (turns.isEmpty()) {
+            toast("还没分出说话人")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("说话人")
+            .setMessage(Speakers.transcriptOf(turns))
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    /**
+     * 章节：按时间把笔记切成几章，点一下跳到那一章的开头。
+     */
+    internal fun showChapters() {
+        val chapters = currentChapters()
+        if (chapters.isEmpty()) {
+            toast("这节课还没分出章节")
+            return
+        }
+        val labels = chapters.map { stampClock(it.startMs) + "  " + it.title }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.note_chapters)
+            .setItems(labels) { _, which -> jumpToStamp(chapters[which].startMs) }
+            .setPositiveButton(R.string.note_chapters_outline) { _, _ -> showChapterOutline() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 这一课的章节：界面和测试都要看它。 */
+    internal fun currentChapters(): List<ChapterIndex.Chapter> =
+        ChapterIndex.chapters(noteTask.current())
+
+    /** 这一课的画面页：一次识别一帧，归并成一页一页。 */
+    internal fun currentSlidePages(): List<SlidePages.Page> = SlidePages.pages(slideFrames)
+
+    /** 这一课的思维导图：笔记的骨架。 */
+    internal fun currentMindMap(): MindMap.Node = MindMap.tree(noteTask.current())
+
+    /** 这一课谁在讲：按停顿和交替推出来的。 */
+    internal fun currentSpeakers(): List<Speakers.SpeakerTurn> =
+        Speakers.diarize(Speakers.utterances(timeline.snapshot().units))
+
+    /** 章节速览：每章一句话，扫一眼就知道这节课讲了什么。 */
+    private fun showChapterOutline() {
+        val outline = ChapterIndex.outline(noteTask.current())
+        if (outline.isBlank()) {
+            toast("这节课还没分出章节")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.note_chapters_outline)
+            .setMessage(outline)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
     /** 记下这一刻：视频的位置，加上这一刻讲的笔记。 */
     private fun markCurrent() {
         if (playbackMs <= 0) {
@@ -2200,7 +2468,7 @@ class MainActivity : Activity() {
         setNoteStatus("接着上次")
     }
 
-    /** 导出：写一个 Markdown 文件，并把内容分享出去。 */
+    /** 导出：选一种格式，写成文件并分享出去。 */
     private fun exportNote() {
         val markdown = noteTask.current()
         if (markdown.isBlank()) {
@@ -2208,23 +2476,141 @@ class MainActivity : Activity() {
             return
         }
         val title = VideoLoader.title.ifBlank { videoInfo?.title ?: "" }.ifBlank { "课堂笔记" }
-        val text = exportText(title, markdown)
+        val formats = arrayOf("Markdown (.md)", "网页 (.html)", "Word (.docx)", "PDF (.pdf)")
+        AlertDialog.Builder(this)
+            .setTitle(R.string.note_export)
+            .setItems(formats) { _, which -> exportAs(title, markdown, which) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 按选中的格式导出。 */
+    internal fun exportAs(title: String, markdown: String, which: Int) {
         val dir = File(filesDir, "exports").apply { mkdirs() }
-        // 文件名带上视频的记号：好几节课都叫「课堂笔记」，会互相覆盖
-        // 记号里还带着分 P：合集里每一集的标题一样，不带 p 会互相覆盖
-        val name = safeFileName(title) + "-" + PartIndex.keyOf(videoLink) + ".md"
-        val file = File(dir, name)
-        try {
-            file.writeText(text)
-        } catch (t: Throwable) {
-            toast("导出失败：" + t.message)
+        when (which) {
+            1 -> {
+                val html = ExportFormats.html(title, videoLink, markdown)
+                shareExport(title, "text/html", File(dir, exportFileName(title, "html")), html)
+            }
+            2 -> {
+                val doc = ExportFormats.docx(title, videoLink, markdown)
+                val file = File(dir, exportFileName(title, "docx"))
+                writeDocx(file, doc)
+                shareExport(
+                    title, "text/plain", file,
+                    title + "（Word 文档已导出：" + file.name + "）",
+                    writeText = false,
+                )
+            }
+            3 -> {
+                val file = File(dir, exportFileName(title, "pdf"))
+                writePdf(title, markdown, file)
+                shareExport(
+                    title, "text/plain", file,
+                    title + "（PDF 已导出：" + file.name + "）",
+                    writeText = false,
+                )
+            }
+            else -> {
+                val text = exportText(title, markdown)
+                shareExport(title, "text/markdown", File(dir, exportFileName(title, "md")), text)
+            }
+        }
+    }
+
+    /** 导出文件的名字：标题 + 视频记号（记号里还带着分 P）。 */
+    private fun exportFileName(title: String, ext: String): String =
+        safeFileName(title) + "-" + PartIndex.keyOf(videoLink) + "." + ext
+
+    /**
+     * 写好文件，把内容分享出去。
+     *
+     * [writeText] 为假时文件已经写好了（Word 和 PDF 是自己写的），
+     * 这时只分享，不能再写一遍——会把二进制文件弄坏。
+     */
+    private fun shareExport(
+        title: String,
+        mime: String,
+        file: File,
+        text: String,
+        writeText: Boolean = true,
+    ) {
+        if (writeText) {
+            try {
+                file.writeText(text)
+            } catch (t: Throwable) {
+                toast("导出失败：" + t.message)
+                return
+            }
+        }
+        if (!file.exists()) {
+            toast("导出失败")
             return
         }
+        toast("已导出 " + file.name)
         val send = Intent(Intent.ACTION_SEND)
-        send.type = "text/markdown"
+        send.type = mime
         send.putExtra(Intent.EXTRA_SUBJECT, title)
         send.putExtra(Intent.EXTRA_TEXT, text)
         startActivity(Intent.createChooser(send, getString(R.string.note_export)))
+    }
+
+    /** Word 包：一个 zip，里面是 OOXML 的几个部件。 */
+    private fun writeDocx(file: File, doc: ExportFormats.Docx) {
+        try {
+            java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+                putEntry(zip, "[Content_Types].xml", doc.contentTypes)
+                putEntry(zip, "_rels/.rels", ExportFormats.rootRels())
+                putEntry(zip, "word/document.xml", doc.documentXml)
+                putEntry(zip, "word/_rels/document.xml.rels", doc.rels)
+                putEntry(zip, "word/styles.xml", ExportFormats.stylesXml())
+            }
+        } catch (t: Throwable) {
+            toast("导出失败：" + t.message)
+        }
+    }
+
+    private fun putEntry(zip: java.util.zip.ZipOutputStream, name: String, text: String) {
+        zip.putNextEntry(java.util.zip.ZipEntry(name))
+        zip.write(text.toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
+    }
+
+    /** PDF：把折好行的正文逐行画到页面上。 */
+    private fun writePdf(title: String, markdown: String, file: File) {
+        val lines = ArrayList<String>()
+        lines.add(title)
+        lines.add("")
+        lines.addAll(ExportFormats.pdfLines(markdown, 40))
+        try {
+            val pdf = android.graphics.pdf.PdfDocument()
+            val paint = android.graphics.Paint().apply {
+                textSize = 12f
+                isAntiAlias = true
+            }
+            val margin = 48f
+            val lineHeight = 18f
+            val perPage = ((842f - margin * 2f) / lineHeight).toInt()
+            var page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, 1).create())
+            var y = margin + 12f
+            for (i in lines.indices) {
+                if (i > 0 && i % perPage == 0) {
+                    pdf.finishPage(page)
+                    page = pdf.startPage(
+                        android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, i / perPage + 1).create(),
+                    )
+                    y = margin + 12f
+                }
+                val line = lines[i]
+                if (line.isNotEmpty()) page.canvas.drawText(line, margin, y, paint)
+                y += lineHeight
+            }
+            pdf.finishPage(page)
+            java.io.FileOutputStream(file).use { pdf.writeTo(it) }
+            pdf.close()
+        } catch (t: Throwable) {
+            toast("导出失败：" + t.message)
+        }
     }
 
     /**
@@ -2251,6 +2637,31 @@ class MainActivity : Activity() {
         val shots = ShotAnchor.table(markdown)
         if (shots.isNotBlank()) {
             out.append("\n---\n\n## 截图\n\n").append(shots)
+        }
+        // 章节速览：复习时先扫一眼，知道自己讲到哪了
+        val outline = ChapterIndex.outline(markdown)
+        if (outline.isNotBlank()) {
+            out.append("\n---\n\n## 章节速览\n\n").append(outline)
+        }
+        // 自测问答表：拿来自己考自己
+        val cards = QuizCards.cards(markdown)
+        if (cards.isNotEmpty()) {
+            out.append("\n---\n\n## 自测\n\n").append(QuizCards.export(cards))
+        }
+        // 画面页：PPT 和板书一页一页的样子
+        val pages = currentSlidePages()
+        if (pages.isNotEmpty()) {
+            out.append("\n---\n\n## 画面页\n\n").append(SlidePages.export(pages))
+        }
+        // 思维导图：笔记的骨架
+        val map = MindMap.export(currentMindMap())
+        if (map.isNotBlank()) {
+            out.append("\n---\n\n## 思维导图\n\n").append(map)
+        }
+        // 说话人：这一课谁在讲
+        val turns = currentSpeakers()
+        if (turns.isNotEmpty()) {
+            out.append("\n---\n\n## 说话人\n\n").append(Speakers.export(turns))
         }
         return out.toString()
     }

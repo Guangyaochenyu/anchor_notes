@@ -251,6 +251,48 @@
                         android:textSize="12sp" />
 
                     <TextView
+                        android:id="@+id/note_quiz"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingStart="10dp"
+                        android:paddingTop="4dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="4dp"
+                        android:text="@string/note_quiz"
+                        android:textColor="#1A4D8F"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/note_structure"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingStart="10dp"
+                        android:paddingTop="4dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="4dp"
+                        android:text="@string/note_structure"
+                        android:textColor="#1A4D8F"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/note_chapters"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingStart="10dp"
+                        android:paddingTop="4dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="4dp"
+                        android:text="@string/note_chapters"
+                        android:textColor="#1A4D8F"
+                        android:textSize="12sp" />
+
+                    <TextView
                         android:id="@+id/note_export"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"

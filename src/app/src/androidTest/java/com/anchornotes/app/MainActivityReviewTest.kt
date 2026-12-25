@@ -79,13 +79,15 @@ class MainActivityReviewTest {
         SystemClock.sleep(2_000L)
     }
 
-    /** 笔记页右上角：复习、重听、书签、导出，一个都不能少。 */
+    /** 笔记页右上角：复习、重听、书签、自测、章节、导出，一个都不能少。 */
     @Test
-    fun 笔记页的四个按钮都在() {
+    fun 笔记页的六个按钮都在() {
         val act = activity!!
         assertNotNull("缺复习按钮", act.findViewById<TextView>(R.id.note_replay))
         assertNotNull("缺重听按钮", act.findViewById<TextView>(R.id.note_repeat))
         assertNotNull("缺书签按钮", act.findViewById<TextView>(R.id.note_marks))
+        assertNotNull("缺自测按钮", act.findViewById<TextView>(R.id.note_quiz))
+        assertNotNull("缺章节按钮", act.findViewById<TextView>(R.id.note_chapters))
         assertNotNull("缺导出按钮", act.findViewById<TextView>(R.id.note_export))
     }
 
@@ -144,14 +146,110 @@ class MainActivityReviewTest {
         val act = activity!!
         val dir = File(context.filesDir, "exports")
         if (dir.exists()) dir.listFiles()?.forEach { it.delete() }
-        click(act.findViewById(R.id.note_export))
-        SystemClock.sleep(500L)
+        // 导出先问格式：这里直接走 Markdown 那一路
+        instrumentation.runOnMainSync { act.exportAs("测试课", note, 0) }
+        SystemClock.sleep(800L)
+        closeSystemPanel()
         val files = dir.listFiles()?.filter { it.name.endsWith(".md") } ?: emptyList()
         assertTrue("导出要写出文件", files.isNotEmpty())
         val text = files.first().readText()
         assertTrue("导出的内容要带标题：" + text, text.contains("#"))
         assertTrue("导出的内容不能带标签：" + text, !text.contains("<span"))
         assertTrue("导出的内容要有时间点对照表：" + text, text.contains("## 时间点"))
+        // 这几段是这轮加的：章节速览、思维导图、自测表都要在导出里
+        assertTrue("导出的内容要有章节速览：" + text, text.contains("## 章节速览"))
+        assertTrue("导出的内容要有思维导图：" + text, text.contains("## 思维导图"))
+        assertTrue("导出的内容要有自测表：" + text, text.contains("## 自测"))
+    }
+
+    /**
+     * 导出别的格式：网页和 PDF 也要真的写出来。
+     *
+     * 文件格式是给外人看的，坏了别人根本看不出来，所以每个都要验一遍。
+     */
+    @Test
+    fun 导出网页和PDF也会写文件() {
+        val act = activity!!
+        val dir = File(context.filesDir, "exports")
+        if (dir.exists()) dir.listFiles()?.forEach { it.delete() }
+        instrumentation.runOnMainSync { act.exportAs("测试课", note, 1) }
+        SystemClock.sleep(800L)
+        closeSystemPanel()
+        instrumentation.runOnMainSync { act.exportAs("测试课", note, 3) }
+        SystemClock.sleep(1500L)
+        closeSystemPanel()
+        val files = dir.listFiles()?.map { it.name } ?: emptyList()
+        assertTrue("要写出网页：" + files, files.any { it.endsWith(".html") })
+        assertTrue("要写出 PDF：" + files, files.any { it.endsWith(".pdf") })
+    }
+
+    /** 章节：笔记按时间能分出章来，每章都有起止时刻。 */
+    @Test
+    fun 章节能按时间分出来() {
+        val act = activity!!
+        val chapters = act.currentChapters()
+        assertTrue("要分得出章节", chapters.isNotEmpty())
+        assertTrue("每章都要有起止时刻：" + chapters.size, chapters[0].endMs >= chapters[0].startMs)
+    }
+
+    /** 自测：能从笔记里抽出问答题，而且每题都带着那一刻。 */
+    @Test
+    fun 自测能抽出会答题的卡() {
+        val act = activity!!
+        instrumentation.runOnMainSync { act.startQuiz() }
+        SystemClock.sleep(500L)
+        val card = act.currentQuizCard()
+        assertNotNull("要抽得出题目", card)
+        assertTrue("题目不能空", card!!.question.isNotBlank())
+        // 答错能跳回那一刻：卡上必须带着时刻
+        assertTrue("卡片要带着时刻", card.atMs >= 0L)
+        closeSystemPanel()
+    }
+
+    /** 自测答过之后：这张卡的复习时间要往后推，今天不该再出现。 */
+    @Test
+    fun 自测之后卡会记下复习时间() {
+        val act = activity!!
+        instrumentation.runOnMainSync { act.startQuiz() }
+        SystemClock.sleep(500L)
+        val card = act.currentQuizCard()
+        assertNotNull("要抽得出题目", card)
+        instrumentation.runOnMainSync { act.answerQuizCard(card!!.answer) }
+        SystemClock.sleep(300L)
+        val due = act.dueQuizCards()
+        assertTrue("答对之后不该马上再出现", due.none { it.id == card!!.id })
+    }
+
+    /** 在弹窗里点一个条目：按文字找到它，再点它的位置。 */
+    private fun pickDialogItem(text: String) {
+        val root = instrumentation.uiAutomation.getRootInActiveWindow()
+        assertNotNull("弹窗要弹出来", root)
+        val items = root!!.findAccessibilityNodeInfosByText(text)
+        assertTrue("弹窗里要有「" + text + "」这一项", items.isNotEmpty())
+        val bounds = android.graphics.Rect()
+        items[0].getBoundsInScreen(bounds)
+        tapAt(bounds.centerX(), bounds.centerY())
+    }
+
+    /** 关掉系统弹出来的面板（分享面板）：它会挡住后面的操作。 */
+    private fun closeSystemPanel() {
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        SystemClock.sleep(300L)
+    }
+
+    /** 点一下屏幕上的某个位置：UiAutomation 没有 click，只能自己塞触摸事件。 */
+    private fun tapAt(x: Int, y: Int) {
+        val now = SystemClock.uptimeMillis()
+        val down = android.view.MotionEvent.obtain(
+            now, now, android.view.MotionEvent.ACTION_DOWN, x.toFloat(), y.toFloat(), 0,
+        )
+        val up = android.view.MotionEvent.obtain(
+            now, now + 60, android.view.MotionEvent.ACTION_UP, x.toFloat(), y.toFloat(), 0,
+        )
+        instrumentation.uiAutomation.injectInputEvent(down, true)
+        instrumentation.uiAutomation.injectInputEvent(up, true)
+        down.recycle()
+        up.recycle()
     }
 
     /**

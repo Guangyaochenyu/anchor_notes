@@ -46,6 +46,22 @@ object BilibiliVideo {
         val cid: Long,
         /** 时长（秒）。 */
         val durationSec: Int,
+        /** 现在放的是第几 P（从 1 开始）。 */
+        val page: Int = 1,
+        /** 合集里的每一集：换集时用得上。 */
+        val pages: List<Page> = emptyList(),
+    )
+
+    /** 合集里的一集。 */
+    class Page(
+        /** 第几 P（从 1 开始）。 */
+        val page: Int,
+        /** 这一集自己的 cid：换播放地址要用。 */
+        val cid: Long,
+        /** 这一集的标题。 */
+        val title: String,
+        /** 这一集的时长（秒）。 */
+        val durationSec: Int,
     )
 
     /** 能下载的流。 */
@@ -145,11 +161,12 @@ object BilibiliVideo {
     /** 链接到空白或中文标点为止。 */
     private val URL_REGEX = Regex("https?://[^\\s，。！？、）】」]+")
 
-    /** 缓存文件的名字：按视频和清晰度分。 */
+    /** 缓存文件的名字：按视频、分 P 和清晰度分。 */
     fun cacheNameOf(link: String): String {
         val bvid = bvidOf(link)
         if (bvid.isEmpty()) return ""
-        return bvid + "-" + QUALITY_720 + ".mp4"
+        // 每一集各下各的：合集课一集一个文件，不带 p 会拿上一集的缓存来放
+        return bvid + "-p" + PartIndex.partOf(link).page + "-" + QUALITY_720 + ".mp4"
     }
 
     /** 查视频信息：标题、时长、cid。 */
@@ -157,7 +174,7 @@ object BilibiliVideo {
         val query = queryOf(link)
         if (query.isEmpty()) return null
         val json = get("https://api.bilibili.com/x/web-interface/view?" + query, false)
-        return parseView(json, query)
+        return parseView(json, query, PartIndex.partOf(link).page)
     }
 
     /** 换播放地址。 */
@@ -228,7 +245,7 @@ object BilibiliVideo {
     }
 
     /** 从 view 接口的返回里读视频信息。 */
-    internal fun parseView(json: String?, query: String): Video? {
+    internal fun parseView(json: String?, query: String, page: Int = 1): Video? {
         if (json.isNullOrBlank()) return null
         return try {
             val root = JSONObject(json)
@@ -237,14 +254,33 @@ object BilibiliVideo {
                 return null
             }
             val data = root.optJSONObject("data") ?: return null
-            val cid = data.optLong("cid")
+            // 合集里的每一集都带着自己的 cid：按 p 号挑那一集
+            val pages = ArrayList<Page>()
+            val arr = data.optJSONArray("pages")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val one = arr.optJSONObject(i) ?: continue
+                    val pageCid = one.optLong("cid")
+                    if (pageCid <= 0L) continue
+                    pages += Page(
+                        page = one.optInt("page", pages.size + 1),
+                        cid = pageCid,
+                        title = one.optString("part"),
+                        durationSec = one.optInt("duration"),
+                    )
+                }
+            }
+            val target = pages.firstOrNull { it.page == page }
+            val cid = target?.cid ?: data.optLong("cid")
             if (cid <= 0L) return null
             Video(
                 query = query,
                 bvid = data.optString("bvid"),
-                title = data.optString("title"),
+                title = target?.title?.takeIf { it.isNotBlank() } ?: data.optString("title"),
                 cid = cid,
-                durationSec = data.optInt("duration"),
+                durationSec = target?.durationSec?.takeIf { it > 0 } ?: data.optInt("duration"),
+                page = page,
+                pages = pages,
             )
         } catch (t: Throwable) {
             Log.w(TAG, "视频信息读不出来：" + t.message)
