@@ -88,6 +88,9 @@ private const val REQ_SCAN_PHOTO = 4322
 /** 挑同步包文件时用的请求号。 */
 private const val REQ_SYNC_PACKAGE = 4323
 
+/** 导出课库时挑保存位置的请求号。 */
+private const val REQ_VAULT_EXPORT = 4324
+
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 
@@ -1422,6 +1425,11 @@ class MainActivity : Activity() {
             importSyncUri(uri)
             return
         }
+        if (requestCode == REQ_VAULT_EXPORT) {
+            val uri = data?.data ?: return
+            writeVaultZip(uri)
+            return
+        }
         if (requestCode != REQ_LOCAL_FILE) return
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
@@ -2253,6 +2261,96 @@ class MainActivity : Activity() {
         noteTask.restore(polished)
         renderNote(polished)
         toast("已改成书面语，原文备份在 backup/")
+    }
+
+    /**
+     * 导出到 Obsidian 仓库：把整个课库打成一个 zip，解压就能用。
+     *
+     * 这是我们「数据归自己」最实在的一步：导出的东西别的工具也认，
+     * 不管我们以后做不做这个 App，笔记都还能接着用。
+     */
+    private fun showVaultExport() {
+        val notes = vaultNotes()
+        if (notes.isEmpty()) {
+            toast("课库还是空的")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导出到 Obsidian")
+            .setMessage("每节课一个 md 文件，带 front-matter、点得回视频的时间戳链接、相关课程双链；笔记里的图一起打包。解压到 Obsidian 仓库根目录就能接着用。")
+            .setPositiveButton("导出") { _, _ -> pickVaultTarget() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 课库里的笔记，换成导出要的样子。 */
+    internal fun vaultNotes(): List<VaultExport.Note> {
+        val out = ArrayList<VaultExport.Note>()
+        for (entry in libraryNotes()) {
+            out.add(
+                VaultExport.Note(
+                    entry.title,
+                    entry.link,
+                    entry.markdown,
+                    entry.updatedAt,
+                )
+            )
+        }
+        return out
+    }
+
+    /** 导出：让用户挑一个地方存。 */
+    private fun pickVaultTarget() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "application/zip"
+        intent.putExtra(Intent.EXTRA_TITLE, "课程库.zip")
+        try {
+            startActivityForResult(intent, REQ_VAULT_EXPORT)
+        } catch (_: Throwable) {
+            toast("打不开文件管理器")
+        }
+    }
+
+    /** 把 zip 写到用户选的地方。 */
+    private fun writeVaultZip(uri: Uri) {
+        val notes = vaultNotes()
+        if (notes.isEmpty()) {
+            toast("课库还是空的")
+            return
+        }
+        Thread {
+            var ok = false
+            try {
+                val bytes = VaultExport.zip(notes, VaultExport.DEFAULT_FOLDER, imageFetcher())
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ok = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "导出失败：" + t.message)
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                toast(if (ok) "已导出课程库" else "导出失败")
+            }
+        }.apply {
+            isDaemon = true
+            name = "vault-export"
+            start()
+        }
+    }
+
+    /** 图片从本地取：纯逻辑层不碰磁盘，这里把地址换成本地文件。 */
+    private fun imageFetcher(): VaultExport.ImageFetcher {
+        return VaultExport.ImageFetcher { url ->
+            val name = LocalImages.fileName(url) ?: return@ImageFetcher null
+            try {
+                val file = imageServer.fileOf(name)
+                if (!file.exists()) return@ImageFetcher null
+                VaultExport.Image(file.name, file.readBytes())
+            } catch (_: Throwable) {
+                null
+            }
+        }
     }
 
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
@@ -3567,7 +3665,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3584,6 +3682,7 @@ class MainActivity : Activity() {
                     10 -> startPodcast()
                     11 -> showLibrary()
                     12 -> showPolishMenu()
+                    13 -> showVaultExport()
                     else -> showChapterOutline()
                 }
             }
