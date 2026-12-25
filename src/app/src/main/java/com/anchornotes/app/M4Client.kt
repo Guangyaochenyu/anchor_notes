@@ -180,6 +180,46 @@ class M4Client(
         return SynthCall(text, content, "", false)
     }
 
+    /**
+     * 追问：这节课的笔记加一个问题，让模型只根据笔记回答。
+     *
+     * 走的是当前这个模型，不动别处的配置：问课不需要最强的模型，
+     * 但也不能用弱的——答错了用户没法分辨。
+     */
+    fun ask(question: String, context: String): SynthCall {
+        val current = spec
+        val post = post(SynthProtocol.askBody(question, context, current), current.endpoint)
+        val body = post.body ?: return SynthCall(null, "", post.failure, post.retryable)
+        val problem = SynthProtocol.problem(body)
+        if (problem != null) {
+            if (problem.startsWith("1002")) coolDown()
+            return SynthCall(null, "", "接口报错：" + problem, true)
+        }
+        val content = SynthProtocol.content(body).orEmpty()
+        if (content.isBlank()) return SynthCall(null, "", "没有正文", false)
+        if (SynthProtocol.finishReason(body) == "length") {
+            return SynthCall(content, content, "回答被截断了", false)
+        }
+        return SynthCall(SynthProtocol.text(content) ?: content, content, "", false)
+    }
+
+    /**
+     * 翻译：请求文本已经拼好了（见 Translate.translateRequest），这里只负责发出去。
+     */
+    fun translate(request: String): SynthCall {
+        val current = spec
+        val post = post(SynthProtocol.translateBody(request, current), current.endpoint)
+        val body = post.body ?: return SynthCall(null, "", post.failure, post.retryable)
+        val problem = SynthProtocol.problem(body)
+        if (problem != null) {
+            if (problem.startsWith("1002")) coolDown()
+            return SynthCall(null, "", "接口报错：" + problem, true)
+        }
+        val content = SynthProtocol.content(body).orEmpty()
+        if (content.isBlank()) return SynthCall(null, "", "没有正文", false)
+        return SynthCall(content, content, "", false)
+    }
+
     /** 一次请求拿到的响应体、失败原因，以及原样再试一次值不值得。 */
     private class Post(val body: String?, val failure: String, val retryable: Boolean)
 

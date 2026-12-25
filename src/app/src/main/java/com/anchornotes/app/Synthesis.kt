@@ -51,6 +51,24 @@ internal object SynthProtocol {
     private const val SYSTEM = RULES + EXAMPLES
 
     /**
+     * 追问用的提示词：只许根据笔记答，不许拿自己的知识补。
+     */
+    private const val ASK_SYSTEM =
+        "你是这节课的助教。用户会问这节课里的问题，材料只有【课堂笔记】。\n" +
+            "只根据笔记回答：笔记里写了的就照笔记说，并指出它在笔记的哪一条；" +
+            "笔记里没写的就直说「笔记里没提到」，不要用自己的知识补。\n" +
+            "回答简短：先给结论，再补一两句依据。\n" +
+            "直接输出回答，不要输出任何别的内容。"
+
+    /**
+     * 翻译用的提示词：只输出译文，一段对一段。
+     */
+    private const val TRANSLATE_SYSTEM =
+        "你是翻译。把给出的原文翻成要求的目标语言。\n" +
+            "一段对一段，顺序不变，不要编号，不要解释，不要加别的内容。\n" +
+            "专业术语（术语表里列出的）保持原样不翻；公式、代码、型号也保持原样。"
+
+    /**
      * 复核用的提示词：比校对更强调逐字判断，因为送来的都是没把握的字。
      */
     private const val VERIFY_SYSTEM =
@@ -183,6 +201,67 @@ internal object SynthProtocol {
         } else {
             root.put("max_completion_tokens", verifyTokens(base))
             // 不传思考等级就是用模型自己的默认强度（接口不认 default 这个值）
+            if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        }
+        return root.toString()
+    }
+
+    /**
+     * 追问请求：把这节课的笔记和问题一起送过去，让模型只根据笔记回答。
+     *
+     * 笔记是唯一的依据：不让它凭自己的知识编，
+     * 答错了比「没答」更糟——用户分不清哪句是老师说的，哪句是模型编的。
+     */
+    fun askBody(question: String, context: String, spec: SynthModel): String {
+        val user = StringBuilder()
+        user.append("【课堂笔记】\n").append(context).append('\n')
+        user.append("【问题】\n").append(question).append('\n')
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", ASK_SYSTEM))
+            .put(JSONObject().put("role", "user").put("content", user.toString()))
+        val root = JSONObject()
+            .put("model", spec.name)
+            .put("messages", messages)
+            .put("stream", false)
+        if (spec.chat) {
+            root.put("max_tokens", 2048)
+            if (spec.thinkingOff) {
+                root.put("thinking", JSONObject().put("type", "disabled"))
+            } else if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        } else {
+            root.put("max_completion_tokens", 4096)
+            if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        }
+        return root.toString()
+    }
+
+    /**
+     * 翻译请求：请求文本已经由 Translate 拼好了（说清翻什么、翻成什么、哪些词不许动），
+     * 这里只负责把它包成一次请求。
+     */
+    fun translateBody(request: String, spec: SynthModel): String {
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", TRANSLATE_SYSTEM))
+            .put(JSONObject().put("role", "user").put("content", request))
+        val root = JSONObject()
+            .put("model", spec.name)
+            .put("messages", messages)
+            .put("stream", false)
+        if (spec.chat) {
+            root.put("max_tokens", 4096)
+            if (spec.thinkingOff) {
+                root.put("thinking", JSONObject().put("type", "disabled"))
+            } else if (spec.reasoningEffort.isNotEmpty()) {
+                root.put("reasoning_effort", spec.reasoningEffort)
+            }
+        } else {
+            root.put("max_completion_tokens", 8192)
             if (spec.reasoningEffort.isNotEmpty()) {
                 root.put("reasoning_effort", spec.reasoningEffort)
             }
