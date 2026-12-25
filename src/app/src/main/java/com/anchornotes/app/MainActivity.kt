@@ -24,6 +24,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -53,6 +54,8 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -314,6 +317,9 @@ class MainActivity : Activity() {
 
     /** 扫描页的照片：跟 scanPages 挨着，顺序一样。 */
     private val scanImages = ArrayList<File>()
+
+    /** 播客播放器：放合成好的音频。 */
+    private var podcastPlayer: MediaPlayer? = null
 
     /** 正在拍的那张照片：拍完才知道写到哪儿了。 */
     private var pendingScanFile: File? = null
@@ -2036,6 +2042,100 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * Audio Overview：把这节课的笔记写成一集播客。
+     *
+     * 对标 Notelec 的「AI 播客」：老师讲、学生听，两个人把这节课的重点过一遍。
+     * 稿子先写出来，再交给系统语音合成器念，念完能直接播。
+     */
+    internal fun podcastScriptText(): String {
+        val note = noteTask.current()
+        if (note.isBlank()) return ""
+        val title = videoTitle.text.toString().ifBlank { "这节课" }
+        return PodcastScript.toPlainText(PodcastScript.scriptOf(note, title))
+    }
+
+    /** 生成播客：写稿、合成、开始播。 */
+    private fun startPodcast() {
+        val script = podcastScriptText()
+        if (script.isBlank()) {
+            toast("还没有笔记")
+            return
+        }
+        showPanel("正在写稿…")
+        Thread {
+            val file = File(filesDir, "podcast.mp3")
+            val ok = synthesizePodcast(script, file)
+            mainHandler.post {
+                if (isDestroyed) return@post
+                if (!ok) {
+                    showPanel("这台设备上没法合成语音", error = true)
+                    return@post
+                }
+                playPodcast(file)
+            }
+        }.apply {
+            isDaemon = true
+            name = "podcast"
+            start()
+        }
+    }
+
+    /**
+     * 把稿子合成一段音频。
+     *
+     * 用系统的语音合成器：不用自己接服务，离线也能念。
+     * 没装语音引擎的设备上会失败，这时老老实实说一声，不假装成功。
+     */
+    private fun synthesizePodcast(text: String, target: File): Boolean {
+        var tts: TextToSpeech? = null
+        val ready = CountDownLatch(1)
+        try {
+            val engine = TextToSpeech(this) { status ->
+                ready.countDown()
+                if (status != TextToSpeech.SUCCESS) {
+                    Log.w(TAG, "语音合成器没起来")
+                }
+            }
+            tts = engine
+            ready.await(10L, TimeUnit.SECONDS)
+            val bundle = Bundle()
+            bundle.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "podcast")
+            val code = engine.synthesizeToFile(text, bundle, target, "podcast")
+            return code == TextToSpeech.SUCCESS && target.exists() && target.length() > 0L
+        } catch (t: Throwable) {
+            Log.w(TAG, "播客合成失败：" + t.message)
+            return false
+        } finally {
+            try {
+                tts?.shutdown()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 播客开播。 */
+    private fun playPodcast(file: File) {
+        try {
+            if (podcastPlayer != null) {
+                podcastPlayer?.release()
+                podcastPlayer = null
+            }
+            val mp = MediaPlayer()
+            podcastPlayer = mp
+            mp.setDataSource(file.absolutePath)
+            mp.setOnPreparedListener { it.start() }
+            mp.setOnCompletionListener {
+                showPanel("播客放完了")
+            }
+            mp.prepareAsync()
+            showPanel("正在播播客")
+        } catch (t: Throwable) {
+            Log.w(TAG, "播客播放失败：" + t.message)
+            showPanel("播客放不出来", error = true)
+        }
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3348,7 +3448,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3362,6 +3462,7 @@ class MainActivity : Activity() {
                     7 -> showFocusMenu()
                     8 -> showSyncMenu()
                     9 -> showAutoTidyMenu()
+                    10 -> startPodcast()
                     else -> showChapterOutline()
                 }
             }

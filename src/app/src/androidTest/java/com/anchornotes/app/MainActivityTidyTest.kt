@@ -57,17 +57,15 @@ class MainActivityTidyTest {
     /**
      * 一段够长的笔记：托管要正文长到一定分量才肯整理。
      *
-     * 每行都带时间戳，跟真实转写出来的笔记一个样子。
+     * 每行正文后面跟着时间戳标记，跟真实转写出来的笔记一个样子。
      */
     private fun noteText(word: String): String {
         val sb = StringBuilder()
         for (i in 1..20) {
-            sb.append("<span class=\"ts\" data-t0=\"").append((i - 1) * 5000)
-                .append("\" data-t1=\"").append(i * 5000).append("\">")
-                .append("第").append(i).append("段讲的是").append(word)
+            sb.append("第").append(i).append("段讲的是").append(word)
                 .append("的第").append(i).append("个要点，这里再补几句让正文长到够分量。")
-                .append("</span>")
-            if (i < 20) sb.append("\n")
+                .append(""" <span class="ts" data-t0="${(i - 1) * 5000}" data-t1="${i * 5000}">[00:00-00:05]</span>""")
+            if (i < 20) sb.append('\n')
         }
         return sb.toString()
     }
