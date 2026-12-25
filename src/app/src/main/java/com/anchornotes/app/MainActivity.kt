@@ -82,6 +82,9 @@ private const val REQ_LOCAL_FILE = 4321
 /** 拍照用的请求号。 */
 private const val REQ_SCAN_PHOTO = 4322
 
+/** 挑同步包文件时用的请求号。 */
+private const val REQ_SYNC_PACKAGE = 4323
+
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
 
@@ -1408,6 +1411,11 @@ class MainActivity : Activity() {
             onScanCaptured()
             return
         }
+        if (requestCode == REQ_SYNC_PACKAGE) {
+            val uri = data?.data ?: return
+            importSyncUri(uri)
+            return
+        }
         if (requestCode != REQ_LOCAL_FILE) return
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
@@ -1824,6 +1832,116 @@ class MainActivity : Activity() {
         val area = findViewById<View>(R.id.transcript_area)
         focusBoxParams?.let { box.layoutParams = it }
         focusAreaParams?.let { area.layoutParams = it }
+    }
+
+    /**
+     * 课库里存过的所有笔记：同步和搜索都要用。
+     */
+    internal fun libraryNotes(): List<SyncPackage.Entry> {
+        val out = ArrayList<SyncPackage.Entry>()
+        for (entry in NoteStore.list(this)) {
+            if (entry.link.isBlank()) continue
+            out.add(
+                SyncPackage.Entry(
+                    entry.link,
+                    entry.title,
+                    NoteStore.load(this, entry.link),
+                    entry.updatedAt,
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * 同步课库：导出、导入。
+     *
+     * 现在还没有服务器，所以同步包是「自己带着走」的那一种：
+     * 导出一段 JSON 发出去，换台手机导进来，课库就齐了。
+     */
+    private fun showSyncMenu() {
+        AlertDialog.Builder(this)
+            .setTitle("同步课库")
+            .setItems(arrayOf("导出同步包", "导入同步包")) { _, which ->
+                if (which == 0) exportSyncPackage() else pickSyncPackage()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 导出同步包：整个课库打成一段 JSON。 */
+    internal fun exportSyncPackageText(): String {
+        val entries = libraryNotes()
+        if (entries.isEmpty()) return ""
+        return SyncPackage.pack(entries, System.currentTimeMillis())
+    }
+
+    /** 导出同步包：存一份，也把内容发出去。 */
+    private fun exportSyncPackage() {
+        val text = exportSyncPackageText()
+        if (text.isEmpty()) {
+            toast("课库还是空的")
+            return
+        }
+        val file = File(File(filesDir, "exports"), "课库同步-" + System.currentTimeMillis() + ".json")
+        try {
+            file.parentFile?.mkdirs()
+            file.writeText(text)
+        } catch (t: Throwable) {
+            toast("导出失败：" + t.message)
+            return
+        }
+        toast("已导出 " + file.name)
+        val send = Intent(Intent.ACTION_SEND)
+        send.type = "application/json"
+        send.putExtra(Intent.EXTRA_SUBJECT, "课库同步包")
+        send.putExtra(Intent.EXTRA_TEXT, text)
+        startActivity(Intent.createChooser(send, getString(R.string.note_export)))
+    }
+
+    /** 导入同步包：挑一个文件。 */
+    private fun pickSyncPackage() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "*/*"
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain"))
+        try {
+            startActivityForResult(intent, REQ_SYNC_PACKAGE)
+        } catch (_: Throwable) {
+            toast("打不开文件管理器")
+        }
+    }
+
+    /** 同步包读进来了：比本地新的写进去。 */
+    internal fun importSyncPackage(text: String): Int {
+        val pack = SyncPackage.unpack(text) ?: return -1
+        val local = libraryNotes()
+        var n = 0
+        for (entry in SyncPackage.toDownload(local, pack.entries)) {
+            NoteStore.save(this, entry.link, entry.title, entry.markdown)
+            n++
+        }
+        return n
+    }
+
+    /** 从系统给的 Uri 里把同步包读进来。 */
+    private fun importSyncUri(uri: Uri) {
+        Thread {
+            val text = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            val n = importSyncPackage(text)
+            mainHandler.post {
+                if (isDestroyed) return@post
+                if (n < 0) toast("这不是同步包") else toast("更新了 " + n + " 份笔记")
+            }
+        }.apply {
+            isDaemon = true
+            name = "sync-import"
+            start()
+        }
     }
 
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
@@ -3138,7 +3256,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3150,6 +3268,7 @@ class MainActivity : Activity() {
                     5 -> showKeyPoints()
                     6 -> showCardsHere()
                     7 -> showFocusMenu()
+                    8 -> showSyncMenu()
                     else -> showChapterOutline()
                 }
             }
