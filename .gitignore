@@ -29,6 +29,8 @@
 !/.tools/setup_arm_emu.sh
 !/.tools/dl_arm64.sh
 !/.tools/extract_frames.py
+# 真机装机脚本
+!/.tools/remote_install_021_usb.ps1
 
 # 临时视频：与 src/app/src/main/assets/a.mp4 是同一个文件
 /b.mp4
