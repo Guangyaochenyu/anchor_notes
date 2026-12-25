@@ -1944,6 +1944,98 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * AI 托管：到点了就自己干两件事——存一份快照，再把笔记整理一遍。
+     *
+     * 托管不是替用户做主：它只做「不会丢」和「省力气」这两件事，
+     * 整理出来的东西单独存着，不动原来的笔记。
+     */
+    internal fun runAutoTidy(now: Long = System.currentTimeMillis()): Int {
+        val text = noteTask.current()
+        if (text.isBlank()) return 0
+        val last = prefs().getLong(KEY_AUTO_TIDY_AT, 0L)
+        if (!AutoTidy.shouldRun(last, now, AUTO_TIDY_INTERVAL_MIN)) return 0
+        val stats = AutoTidy.NoteStats(
+            textLength = text.length,
+            segments = countStampLines(text),
+            quizCards = quizState.list.size,
+            dueCards = todayPlan().cards.size,
+            minutesSinceTidy = ((now - last) / 60_000L).toInt(),
+        )
+        var done = 0
+        for (step in AutoTidy.planFor(stats)) {
+            when (step.action) {
+                AutoTidy.Action.快照 -> {
+                    saveAutoSnapshot(text, now)
+                    done++
+                }
+                AutoTidy.Action.整理 -> {
+                    saveAutoTidy(text, now)
+                    done++
+                }
+                else -> {
+                }
+            }
+        }
+        prefs().edit().putLong(KEY_AUTO_TIDY_AT, now).apply()
+        return done
+    }
+
+    /** 正文里带时间戳的段落有几段。 */
+    private fun countStampLines(text: String): Int {
+        var n = 0
+        for (line in text.lines()) {
+            if (line.contains("data-t0")) n++
+        }
+        return n
+    }
+
+    /** 托管的快照存到哪儿。 */
+    private fun autoDir(name: String): File = File(filesDir, name).apply { mkdirs() }
+
+    /** 存一份快照：手机崩了、App 被杀了，笔记还在。 */
+    private fun saveAutoSnapshot(text: String, now: Long) {
+        try {
+            val file = File(autoDir("snapshots"), "note-" + now + ".md")
+            file.writeText(text)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 自动整理：分好的段落单独存一份，原笔记不动。 */
+    private fun saveAutoTidy(text: String, now: Long) {
+        try {
+            val sections = AutoTidy.tidy(text)
+            if (sections.isEmpty()) return
+            val sb = StringBuilder()
+            for (section in sections) {
+                sb.append(section).append("\n\n")
+            }
+            File(autoDir("tidy"), "note-" + now + ".md").writeText(sb.toString())
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 托管的菜单：看状态，也能马上干一遍。 */
+    private fun showAutoTidyMenu() {
+        val last = prefs().getLong(KEY_AUTO_TIDY_AT, 0L)
+        val text = noteTask.current()
+        val status = if (text.isBlank()) {
+            "还没有笔记，托管没什么可管的"
+        } else {
+            "上次托管：" + (if (last <= 0L) "还没跑过" else stampClock(last))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("AI 托管")
+            .setMessage(status + "\n托管会定时存快照、整理笔记，原笔记不会被改。")
+            .setPositiveButton("现在跑一遍") { _, _ ->
+                val n = runAutoTidy()
+                toast(if (n > 0) "托管干了 " + n + " 件事" else "现在没什么要干的")
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -3256,7 +3348,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3269,6 +3361,7 @@ class MainActivity : Activity() {
                     6 -> showCardsHere()
                     7 -> showFocusMenu()
                     8 -> showSyncMenu()
+                    9 -> showAutoTidyMenu()
                     else -> showChapterOutline()
                 }
             }
@@ -4149,6 +4242,12 @@ class MainActivity : Activity() {
 
     internal companion object {
         const val TAG = "AnchorNotes"
+
+        /** 托管上次干活的时刻：隔多久再干一轮。 */
+        const val KEY_AUTO_TIDY_AT = "auto_tidy_at"
+
+        /** 托管的间隔：半小时一轮，够勤也不打扰。 */
+        private const val AUTO_TIDY_INTERVAL_MIN = 30
         const val REQUEST_RECORD_AUDIO = 200
         const val ICON_ALPHA = 0.8f
         const val MONITOR_INTERVAL_MS = 100L
