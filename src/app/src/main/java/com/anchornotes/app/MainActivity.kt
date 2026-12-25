@@ -45,6 +45,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.FrameLayout
@@ -90,6 +91,11 @@ private const val REQ_SYNC_PACKAGE = 4323
 
 /** 导出课库时挑保存位置的请求号。 */
 private const val REQ_VAULT_EXPORT = 4324
+
+/** WebDAV 同步的服务器配置：只存在这台设备上。 */
+private const val KEY_WEBDAV_URL = "webdav_url"
+private const val KEY_WEBDAV_USER = "webdav_user"
+private const val KEY_WEBDAV_PASS = "webdav_pass"
 
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
@@ -264,7 +270,7 @@ class MainActivity : Activity() {
     }
 
     /** OCR 引擎：模型在 assets 里，第一次用才加载。 */
-    private val ocrEngine by lazy { OcrEngine(assets) }
+    private val ocrEngine by lazy { OcrEngine.shared(this) }
 
     /** 抓当前画面的一帧。以后接摄像头也走这一层。 */
     private val frameGrabber = FrameGrabber()
@@ -617,6 +623,28 @@ class MainActivity : Activity() {
         confidenceTask?.stop()
         noteTask.stop()
         mainHandler.removeCallbacks(autoOcrTask)
+        // 定时回调逐个撤：不能一把全撤——引擎加载完的通知也在这个队列里，
+        // 撤了就没人去释放那份模型，原生内存就漏了
+        mainHandler.removeCallbacks(progressUpdater)
+        mainHandler.removeCallbacks(networkWatcher)
+        mainHandler.removeCallbacks(captureWatchdog)
+        // WebView 不销毁就占着原生内存：开一次课一个，跑几十次就撑爆
+        try {
+            if (::noteWeb.isInitialized) {
+                noteWeb.stopLoading()
+                noteWeb.loadUrl("about:blank")
+                noteWeb.destroy()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            if (::ocrWeb.isInitialized) {
+                ocrWeb.stopLoading()
+                ocrWeb.loadUrl("about:blank")
+                ocrWeb.destroy()
+            }
+        } catch (_: Throwable) {
+        }
         subtitleService.stop()
         // 图片服务器要停：不停就占着一个端口，跑久了端口就不够用了
         try {
@@ -2353,6 +2381,131 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * WebDAV 同步：借用户的网盘（坚果云、Nextcloud、群晖）做多端同步。
+     *
+     * 0.4.4 的同步包要手动导出导入；这里是真的自己对上：
+     * 手机和电脑指向同一个网盘目录，改了哪边，下次同步就都看见了。
+     */
+    private fun showWebDavMenu() {
+        val saved = webDavConfig()
+        val urlInput = EditText(this).apply {
+            hint = "https://dav.example.com/dav"
+            setText(saved?.baseUrl ?: "")
+            setSingleLine(true)
+        }
+        val userInput = EditText(this).apply {
+            hint = "账号"
+            setText(saved?.user ?: "")
+            setSingleLine(true)
+        }
+        val passInput = EditText(this).apply {
+            hint = "密码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        val hint = TextView(this).apply {
+            text = "坚果云、Nextcloud、群晖都支持。密码只存在这台设备上，不上传。"
+            textSize = 12f
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 24, 56, 0)
+            addView(urlInput)
+            addView(userInput)
+            addView(passInput)
+            addView(hint)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("WebDAV 同步")
+            .setView(box)
+            .setPositiveButton("同步") { _, _ ->
+                val config = WebDavSync.Config(
+                    urlInput.text.toString().trim(),
+                    userInput.text.toString().trim(),
+                    passInput.text.toString(),
+                )
+                val problem = WebDavSync.validate(config)
+                if (problem.isNotBlank()) {
+                    toast(problem)
+                    return@setPositiveButton
+                }
+                saveWebDavConfig(config)
+                runWebDavSync(config)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** 存着的服务器配置：没配过就 null。 */
+    internal fun webDavConfig(): WebDavSync.Config? {
+        val p = prefs()
+        val url = p.getString(KEY_WEBDAV_URL, "") ?: ""
+        if (url.isBlank()) return null
+        return WebDavSync.Config(
+            url,
+            p.getString(KEY_WEBDAV_USER, "") ?: "",
+            p.getString(KEY_WEBDAV_PASS, "") ?: "",
+        )
+    }
+
+    /** 把配置存下来：只在这台设备上。 */
+    internal fun saveWebDavConfig(config: WebDavSync.Config) {
+        prefs().edit()
+            .putString(KEY_WEBDAV_URL, config.baseUrl.trim())
+            .putString(KEY_WEBDAV_USER, config.user.trim())
+            .putString(KEY_WEBDAV_PASS, config.password)
+            .apply()
+    }
+
+    /** 本地笔记，换成同步要的样子：正文用 Obsidian 那种格式，远端也认。 */
+    internal fun syncLocalNotes(): List<WebDavSync.LocalNote> {
+        val out = ArrayList<WebDavSync.LocalNote>()
+        for (entry in libraryNotes()) {
+            val note = VaultExport.Note(entry.title, entry.link, entry.markdown, entry.updatedAt)
+            out.add(WebDavSync.LocalNote(entry.link, VaultExport.build(note).content, entry.updatedAt))
+        }
+        return out
+    }
+
+    /** 跑一轮同步：先列远端，再传该传的、拿该拿的。 */
+    private fun runWebDavSync(config: WebDavSync.Config) {
+        showPanel("正在同步…")
+        Thread {
+            var message = "同步失败"
+            try {
+                WebDavClient.ensureFolder(config)
+                val remote = WebDavClient.list(config)
+                val plan = WebDavSync.plan(config, syncLocalNotes(), remote)
+                var uploaded = 0
+                for (u in plan.uploads) {
+                    if (WebDavClient.put(config, u.path, u.body)) uploaded++
+                }
+                var downloaded = 0
+                for (d in plan.downloads) {
+                    val r = WebDavClient.get(config, d.path)
+                    if (!r.ok()) continue
+                    val link = WebDavSync.linkOf(r.body)
+                    if (link.isBlank()) continue
+                    val title = WebDavSync.titleOf(r.body)
+                    NoteStore.save(applicationContext, link, title, WebDavSync.bodyOf(r.body))
+                    downloaded++
+                }
+                message = "上传 " + uploaded + " 份，下载 " + downloaded + " 份"
+            } catch (t: Throwable) {
+                message = "同步失败：" + t.message
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                toast(message)
+            }
+        }.apply {
+            isDaemon = true
+            name = "webdav-sync"
+            start()
+        }
+    }
+
     /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
     private fun applyImportedNote(title: String, pages: List<String>) {
         if (pages.isEmpty()) {
@@ -2626,9 +2779,11 @@ class MainActivity : Activity() {
 
     private fun stopPlayback(drain: Boolean) {
         pendingPlay = false
+        // 进度回调先撤：不在这里撤的话，没在播放的时候撤不掉，
+        // 下一轮播放就多一个回调跟着转
+        mainHandler.removeCallbacks(progressUpdater)
         if (!isPlaying) return
         isPlaying = false
-        mainHandler.removeCallbacks(progressUpdater)
         try {
             player.pause()
         } catch (_: Throwable) {
@@ -2970,6 +3125,8 @@ class MainActivity : Activity() {
     private fun flushNote() {
         val html = pendingNoteHtml ?: return
         if (!noteWebReady) return
+        // 页面已经走了就别再往里塞内容：WebView 销毁后再调用会抛
+        if (isDestroyed) return
         pendingNoteHtml = null
         noteWeb.evaluateJavascript("setContent(" + JSONObject.quote(html) + ")", null)
         reportImages(noteWeb, 1500)
@@ -2990,6 +3147,8 @@ class MainActivity : Activity() {
     private fun flushOcr() {
         val html = pendingOcrHtml ?: return
         if (!ocrWebReady) return
+        // 页面已经走了就别再往里塞内容：WebView 销毁后再调用会抛
+        if (isDestroyed) return
         pendingOcrHtml = null
         ocrWeb.evaluateJavascript("setContent(" + JSONObject.quote(html) + ")", null)
         reportImages(ocrWeb, 1500)
@@ -3665,7 +3824,7 @@ class MainActivity : Activity() {
      * 各占一个按钮会把工具栏挤扁，所以合成一个入口。
      */
     private fun showStructure() {
-        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian")
+        val options = arrayOf("章节速览", "画面页", "思维导图", "说话人", "今日复习", "要点清单", "此刻的题", "专注模式", "同步课库", "AI 托管", "播客", "课库搜索", "书面化", "导出到 Obsidian", "WebDAV 同步")
         AlertDialog.Builder(this)
             .setTitle(R.string.note_structure)
             .setItems(options) { _, which ->
@@ -3683,6 +3842,7 @@ class MainActivity : Activity() {
                     11 -> showLibrary()
                     12 -> showPolishMenu()
                     13 -> showVaultExport()
+                    14 -> showWebDavMenu()
                     else -> showChapterOutline()
                 }
             }

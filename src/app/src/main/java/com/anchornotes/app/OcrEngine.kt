@@ -3,6 +3,7 @@ package com.anchornotes.app
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import android.content.Context
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -366,6 +367,26 @@ class OcrEngine(private val assets: AssetManager) {
 
     companion object {
         private const val TAG = "AnchorNotes"
+
+        /** 整个进程共用一份：模型 21 MB，会话还占原生内存。 */
+        @Volatile
+        private var sharedEngine: OcrEngine? = null
+
+        /**
+         * 拿进程里那一份 OCR 引擎。
+         *
+         * 以前每个 Activity 各自装一份模型：转屏一次、页面重建一次就多一份，
+         * 跑久了内存一路涨，最后被系统杀掉。现在整个进程就一份，谁用都是它。
+         */
+        @Synchronized
+        fun shared(context: Context): OcrEngine {
+            var engine = sharedEngine
+            if (engine == null) {
+                engine = OcrEngine(context.applicationContext.assets)
+                sharedEngine = engine
+            }
+            return engine
+        }
 
         /** 模型放在 assets 的哪个目录下。 */
         const val MODEL_DIR = "ocr"
