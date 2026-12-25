@@ -142,6 +142,12 @@ class VideoKindsTest {
         assertFalse(VideoKinds.isSupported(VideoKinds.Kind.未知))
     }
 
+    /** 名字里的空格也要换掉：带空格的文件名到处都不方便。 */
+    @Test
+    fun localFileName把空格也换掉() {
+        assertEquals("lecture_01.mp4", VideoKinds.localFileName("/storage/emulated/0/Movies/lecture 01.mp4"))
+    }
+
     @Test
     fun localFileName去掉目录和非法字符() {
         assertEquals("lecture.mp4", VideoKinds.localFileName("/storage/emulated/0/Movies/lecture.mp4"))

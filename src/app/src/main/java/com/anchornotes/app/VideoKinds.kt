@@ -250,6 +250,7 @@ object VideoKinds {
     private fun isIllegalNameChar(c: Char): Boolean =
         c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
             c == '"' || c == '<' || c == '>' || c == '|' ||
+            c == ' ' ||
             c.code < 32 || c.code == 127
 
     /**

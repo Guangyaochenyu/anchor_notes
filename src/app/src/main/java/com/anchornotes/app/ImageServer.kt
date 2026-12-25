@@ -26,7 +26,7 @@ class ImageServer(private val dir: File, private val videoDir: File = dir) {
     companion object {
         const val HOST = "127.0.0.1"
         const val PORT_FIRST = 8765
-        const val PORT_LAST = 8785
+        const val PORT_LAST = 8865
 
         /** 图片目录最多留多少张。 */
         const val KEEP_PNG = 200

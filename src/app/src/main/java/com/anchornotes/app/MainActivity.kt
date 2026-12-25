@@ -72,7 +72,7 @@ internal const val SCENE_REF_LIMIT = 30
 internal const val AUTO_OCR_INTERVAL_MS = 15_000L
 
 /** 挑本机视频文件时用的请求号。 */
-private const val REQ_LOCAL_VIDEO = 4321
+private const val REQ_LOCAL_FILE = 4321
 
 /** 一次渲染出来的两份内容：上面带对比标注的、下面只留修改后文字的。 */
 internal class Rendered(val marked: CharSequence, val plain: CharSequence)
@@ -291,6 +291,12 @@ class MainActivity : Activity() {
 
     /** 本机视频：从手机里挑过来的，已经复制进自己的目录了。 */
     private var localVideo: File? = null
+
+    /** 本机音频：导入进来的音频，转写读的就是它。 */
+    private var audioFile: File? = null
+
+    /** 导入进来的文档（PDF、幻灯片、图片）：认出来的字就是这节课的笔记。 */
+    private var importedPages: List<String> = emptyList()
 
     // ---------- 复习 ----------
     /** 复习要播的片段：笔记覆盖了视频的哪几段。 */
@@ -571,6 +577,11 @@ class MainActivity : Activity() {
         noteTask.stop()
         mainHandler.removeCallbacks(autoOcrTask)
         subtitleService.stop()
+        // 图片服务器要停：不停就占着一个端口，跑久了端口就不够用了
+        try {
+            if (::imageServer.isInitialized) imageServer.stop()
+        } catch (_: Throwable) {
+        }
         try {
             player.setSurface(null)
         } catch (_: Throwable) {
@@ -1195,6 +1206,11 @@ class MainActivity : Activity() {
      * 下完了就读本地文件（seek 快）；还在下就走本机服务器，边下边读。
      */
     private fun videoSourceForTranscription(): VideoSource {
+        // 导入进来的音频：转写读它
+        val audio = audioFile
+        if (audio != null && audio.exists() && audio.length() > 0L) {
+            return VideoSource(this, audio, null)
+        }
         val file = videoFile
         if (file != null && file.exists() && file.length() > 0L) {
             return VideoSource(this, file, null)
@@ -1270,15 +1286,15 @@ class MainActivity : Activity() {
         input.setText(videoLink)
         input.setSingleLine(true)
         AlertDialog.Builder(this)
-            .setTitle("换一个视频")
-            .setMessage("贴 B 站链接或者 BV 号；也可以贴本机视频文件的路径")
+            .setTitle("换一个来源")
+            .setMessage("贴 B 站链接或者 BV 号；也可以贴本机文件的路径（视频、音频、PDF、幻灯片）")
             .setView(input)
             .setPositiveButton("换") { _, _ ->
                 val raw = input.text.toString().trim()
                 if (raw.isEmpty()) return@setPositiveButton
                 applyVideoInput(raw)
             }
-            .setNeutralButton("选文件") { _, _ -> pickLocalVideo() }
+            .setNeutralButton("选文件") { _, _ -> pickLocalFile() }
             .setNegativeButton("取消", null)
             .show()
     }
@@ -1292,6 +1308,13 @@ class MainActivity : Activity() {
      * 返回一个词，给测试看走了哪条路：bili / local / youtube / unknown。
      */
     internal fun applyVideoInput(raw: String): String {
+        // 本机文件：先按扩展名认，视频之外还有音频、PDF、幻灯片
+        val trimmed = raw.trim()
+        val remote = trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)
+        if (!remote && LocalImport.planOf(trimmed) != null) {
+            importLocalFile(File(VideoKinds.localPathOf(trimmed)))
+            return "local"
+        }
         return when (VideoKinds.kindOf(raw)) {
             VideoKinds.Kind.B站 -> {
                 localVideo = null
@@ -1304,7 +1327,7 @@ class MainActivity : Activity() {
                 "youtube"
             }
             VideoKinds.Kind.本地文件 -> {
-                importLocal(File(VideoKinds.localPathOf(raw)))
+                importLocalFile(File(VideoKinds.localPathOf(raw)))
                 "local"
             }
             VideoKinds.Kind.未知 -> {
@@ -1314,13 +1337,27 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 从手机里挑一个视频文件。 */
-    private fun pickLocalVideo() {
+    /**
+     * 从手机里挑一个文件：视频、音频、PDF、幻灯片都收。
+     *
+     * 一次挑齐：文件管理器按类型过滤，用户不用自己在里面翻。
+     */
+    private fun pickLocalFile() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.type = "video/*"
+        intent.type = "*/*"
+        intent.putExtra(
+            Intent.EXTRA_MIME_TYPES,
+            arrayOf(
+                "video/*",
+                "audio/*",
+                "application/pdf",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "application/vnd.ms-powerpoint",
+            )
+        )
         try {
-            startActivityForResult(intent, REQ_LOCAL_VIDEO)
+            startActivityForResult(intent, REQ_LOCAL_FILE)
         } catch (_: Throwable) {
             toast("打不开文件管理器")
         }
@@ -1329,18 +1366,32 @@ class MainActivity : Activity() {
     /** 挑完文件：把它复制进来。 */
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_LOCAL_VIDEO) return
+        if (requestCode != REQ_LOCAL_FILE) return
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         importLocalUri(uri)
     }
 
-    /** 导入本机视频：复制在后台做，做完了接上播放器。 */
-    private fun importLocal(source: File) {
+    /**
+     * 导入本机文件：按类型分头处理。
+     *
+     * 视频照旧播；音频直接转写；PDF、幻灯片、图片走 OCR，认出多少写多少。
+     */
+    private fun importLocalFile(source: File) {
+        val plan = LocalImport.planOf(source.name)
+        if (plan == null) {
+            toast("认不出这个文件")
+            return
+        }
         if (!source.isFile) {
             toast("找不到这个文件")
             return
         }
+        copyThenUse(source, plan)
+    }
+
+    /** 复制进自己的目录，再按类型分头处理。 */
+    private fun copyThenUse(source: File, plan: LocalImport.Plan) {
         showPanel("正在导入…")
         Thread {
             val target = importLocalNow(source)
@@ -1350,13 +1401,114 @@ class MainActivity : Activity() {
                     showPanel("这个文件导不进来", error = true)
                     return@post
                 }
-                useLocalVideo(target)
+                useLocalFile(target, plan)
             }
         }.apply {
             isDaemon = true
             name = "local-import"
             start()
         }
+    }
+
+    /** 复制好的本机文件：视频播、音频转写、文档认字。 */
+    private fun useLocalFile(target: File, plan: LocalImport.Plan) {
+        when (plan.kind) {
+            LocalImport.Kind.视频 -> useLocalVideo(target)
+            LocalImport.Kind.音频 -> useLocalAudio(target)
+            LocalImport.Kind.PDF,
+            LocalImport.Kind.PPT,
+            LocalImport.Kind.图片 -> importLocalDocument(target, plan)
+            LocalImport.Kind.未知 -> toast("认不出这个文件")
+        }
+    }
+
+    /**
+     * 本机音频接上：记住它，然后开始转写。
+     *
+     * 音频没有画面，只有声音：转写出来的文字就是这节课的笔记。
+     */
+    private fun useLocalAudio(target: File) {
+        localVideo = null
+        audioFile = target
+        setVideoLink(target.absolutePath)
+        videoBadge.text = target.name
+        videoTitle.text = target.name
+        showPanel("音频：" + target.name)
+        toast("已导入，正在转写…")
+        startTranscription(0L)
+    }
+
+    /**
+     * 导入文档：PDF、幻灯片、图片。
+     *
+     * 一页一页认字，认出来的就是这节课的笔记；
+     * 认不出的页留个空页，页码不会错位。
+     */
+    private fun importLocalDocument(target: File, plan: LocalImport.Plan) {
+        showPanel("正在认字…")
+        Thread {
+            val pages = ArrayList<Bitmap>()
+            when (plan.kind) {
+                LocalImport.Kind.PDF -> LocalFiles.renderPdf(target) { pages.add(it) }
+                LocalImport.Kind.PPT -> pages.addAll(LocalFiles.slideImages(target))
+                LocalImport.Kind.图片 -> {
+                    val bitmap = LocalFiles.decodeImage(target)
+                    if (bitmap != null) pages.add(bitmap)
+                }
+                else -> {
+                }
+            }
+            val texts = ArrayList<String>()
+            for (page in pages) {
+                texts.add(recognizePage(page))
+                page.recycle()
+            }
+            mainHandler.post {
+                if (isDestroyed) return@post
+                setVideoLink(target.absolutePath)
+                videoBadge.text = target.name
+                videoTitle.text = target.name
+                applyImportedNote(target.name, texts)
+            }
+        }.apply {
+            isDaemon = true
+            name = "local-ocr"
+            start()
+        }
+    }
+
+    /** 一页图认成文字：认不出来就是空串。 */
+    private fun recognizePage(page: Bitmap): String {
+        return try {
+            if (!ocrEngine.ensureLoaded()) return ""
+            val result = ocrEngine.recognize(page)
+            result.lines.joinToString("\n") { it.text }.trim()
+        } catch (t: Throwable) {
+            Log.w(TAG, "认字失败：" + t.message)
+            ""
+        }
+    }
+
+    /** 导入出来的文字当这节课的笔记：存下来、显示出来。 */
+    private fun applyImportedNote(title: String, pages: List<String>) {
+        if (pages.isEmpty()) {
+            showPanel("这个文件里没认出字", error = true)
+            return
+        }
+        val sb = StringBuilder()
+        for ((index, text) in pages.withIndex()) {
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("## 第 ").append(index + 1).append(" 页\n\n")
+            if (text.isNotBlank()) sb.append(text)
+        }
+        val markdown = sb.toString()
+        importedPages = pages
+        NoteStore.save(this, videoLink, title, markdown)
+        noteShowsSample = false
+        noteTask.restore(markdown)
+        renderNote(markdown)
+        setNoteStatus("已导入：" + title)
+        showPanel(title + "：认出 " + pages.size + " 页")
     }
 
     /**
@@ -1376,6 +1528,7 @@ class MainActivity : Activity() {
     /** 本机视频接上：记住它、显示它、开始播。 */
     private fun useLocalVideo(target: File) {
         localVideo = target
+        audioFile = null
         setVideoLink(target.absolutePath)
         videoBadge.text = target.name
         videoTitle.text = target.name
@@ -1385,11 +1538,18 @@ class MainActivity : Activity() {
 
     /** 从系统给的 Uri 里把文件搬进来。 */
     private fun importLocalUri(uri: Uri) {
+        // 局部变量别叫 name：它会把 Thread.name 遮住，apply 里就赋不成了
+        val fileName = displayNameOf(uri)
+        val plan = LocalImport.planOf(fileName)
+        if (plan == null) {
+            toast("认不出这个文件")
+            return
+        }
         showPanel("正在导入…")
         Thread {
             val dir = videoDir()
             if (!dir.exists()) dir.mkdirs()
-            val target = File(dir, "local-" + VideoKinds.localFileName(displayNameOf(uri)))
+            val target = File(dir, "local-" + VideoKinds.localFileName(fileName))
             val ok = copyUriInto(uri, target)
             mainHandler.post {
                 if (isDestroyed) return@post
@@ -1397,7 +1557,7 @@ class MainActivity : Activity() {
                     showPanel("这个文件导不进来", error = true)
                     return@post
                 }
-                useLocalVideo(target)
+                useLocalFile(target, plan)
             }
         }.apply {
             isDaemon = true
