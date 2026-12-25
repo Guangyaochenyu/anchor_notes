@@ -59,6 +59,9 @@ internal const val VIDEO_ASSET = "a.mp4"
 /** 要播的视频链接记在哪。 */
 internal const val KEY_VIDEO_LINK = "video_link"
 
+/** 上次用的播放速度。 */
+internal const val KEY_SPEED = "playback_speed"
+
 /** 课件画面上的文字最多带多少条进校对请求：太多会淹没提示词。 */
 internal const val SCENE_REF_LIMIT = 30
 
@@ -228,6 +231,12 @@ class MainActivity : Activity() {
     private var completed = false
     private var durationMs = 0
 
+    /** 播放速度：0.5x 到 4x。记着，下次接着用。 */
+    private var playbackSpeed = PlaybackSpeed.DEFAULT
+
+    /** 倍速按钮：点一下变快，长按变慢。 */
+    private lateinit var speedButton: android.widget.TextView
+
     /** 视频当前播放位置（毫秒）。主线程每 0.1 秒更新一次，转写线程按它控制节奏。 */
     @Volatile
     private var playbackMs = 0L
@@ -352,6 +361,7 @@ class MainActivity : Activity() {
         videoTitle = findViewById(R.id.video_title)
         videoStatus = findViewById(R.id.video_status)
         videoBadge = findViewById(R.id.video_badge)
+        speedButton = findViewById(R.id.speed_button)
         videoBar = findViewById(R.id.video_bar)
         videoBarText = findViewById(R.id.video_bar_text)
         seekBar = findViewById(R.id.video_seek)
@@ -848,6 +858,11 @@ class MainActivity : Activity() {
         loadReviewState()
         videoBadge.setOnClickListener { openLinkInBrowser() }
         videoBadge.setOnLongClickListener { askForLink(); true }
+        // 倍速：点一下变快，长按变慢；上次的速度记着
+        playbackSpeed = SpeedMemory.load(prefs().getString(KEY_SPEED, null))
+        updateSpeedLabel()
+        speedButton.setOnClickListener { applySpeed(PlaybackSpeed.next(playbackSpeed)) }
+        speedButton.setOnLongClickListener { applySpeed(PlaybackSpeed.prev(playbackSpeed)); true }
         // 下载那边有事时通知这边
         VideoLoader.callback = loaderCallback
         VideoLoader.addProgressWatcher(progressWatcher)
@@ -1269,6 +1284,8 @@ class MainActivity : Activity() {
         seekBar.max = durationMs
         // 曲线的横轴范围：视频有多长
         noteCurve.setDuration(durationMs.toLong())
+        // 播放器好了才谈得上倍速：有的设备只认固定几个速度，设在别处会抛异常
+        applySpeed(playbackSpeed)
         if (pendingPlay) {
             startPlayback()
         } else {
@@ -1342,6 +1359,57 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
         }
         stopTranscription(drain)
+    }
+
+    /**
+     * 改播放速度。
+     *
+     * 有的设备只认固定几个速度，硬设会抛异常：退到最接近的一档，再不行就按正常速度走。
+     */
+    private fun applySpeed(want: Float) {
+        val target = PlaybackSpeed.normalize(want)
+        if (!prepared) {
+            playbackSpeed = target
+            updateSpeedLabel()
+            return
+        }
+        val wasPlaying = player.isPlaying
+        var applied = target
+        try {
+            player.setPlaybackParams(android.media.PlaybackParams().setSpeed(applied).setPitch(1.0f))
+        } catch (t: Throwable) {
+            applied = PlaybackSpeed.nearest(PlaybackSpeed.PRESETS, target)
+            try {
+                player.setPlaybackParams(android.media.PlaybackParams().setSpeed(applied))
+            } catch (t2: Throwable) {
+                applied = PlaybackSpeed.DEFAULT
+            }
+        }
+        playbackSpeed = applied
+        prefs().edit().putString(KEY_SPEED, SpeedMemory.store(applied)).apply()
+        updateSpeedLabel()
+        // 设速度会把播放器切进播放状态：原来停着的要停回去
+        if (!wasPlaying && player.isPlaying) {
+            try {
+                player.pause()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 倍速按钮上的字：1.0x、1.5x 这样。 */
+    private fun updateSpeedLabel() {
+        speedButton.text = speedText(playbackSpeed)
+    }
+
+    private fun speedText(speed: Float): String {
+        val value = PlaybackSpeed.normalize(speed)
+        val text = if (value == Math.round(value.toDouble()).toFloat()) {
+            value.toInt().toString() + ".0"
+        } else {
+            String.format(java.util.Locale.US, "%.2f", value)
+        }
+        return text + "x"
     }
 
     private fun seekTo(ms: Int) {
@@ -2143,7 +2211,8 @@ class MainActivity : Activity() {
         val text = exportText(title, markdown)
         val dir = File(filesDir, "exports").apply { mkdirs() }
         // 文件名带上视频的记号：好几节课都叫「课堂笔记」，会互相覆盖
-        val name = safeFileName(title) + "-" + NoteStore.keyOf(videoLink).take(6) + ".md"
+        // 记号里还带着分 P：合集里每一集的标题一样，不带 p 会互相覆盖
+        val name = safeFileName(title) + "-" + PartIndex.keyOf(videoLink) + ".md"
         val file = File(dir, name)
         try {
             file.writeText(text)
@@ -2178,6 +2247,11 @@ class MainActivity : Activity() {
                     .append("  ").append(point.text).append("\n")
             }
         }
+        // 截图锚点：哪一刻留了哪张图，导出去也要看得见
+        val shots = ShotAnchor.table(markdown)
+        if (shots.isNotBlank()) {
+            out.append("\n---\n\n## 截图\n\n").append(shots)
+        }
         return out.toString()
     }
 
@@ -2190,15 +2264,32 @@ class MainActivity : Activity() {
      * 换视频：链接变了就把旧笔记清掉，新的一节课跟旧的对不上。
      */
     private fun setVideoLink(link: String) {
-        if (link == videoLink) return
-        videoLink = link
-        prefs().edit().putString(KEY_VIDEO_LINK, link).apply()
+        // 分 P 的链接统一成带 p 的样子：不带 p 和 p=1 是同一集，
+        // 存成两份笔记就等于同一节课有两份，复习时对不上
+        val normalized = PartIndex.withPart(link, PartIndex.partOf(link).page)
+        if (normalized == videoLink) return
+        videoLink = normalized
+        prefs().edit().putString(KEY_VIDEO_LINK, normalized).apply()
         noteTask.clear()
         noteShowsSample = false
         // 这个视频以前听过：把存的笔记拿回来接着用
         loadSavedNote()
         // 换了一节课，复习进度和书签也跟着换
         loadReviewState()
+    }
+
+    /**
+     * 换到合集里的另一集。
+     *
+     * 链接一变，这一集就是另一节课：笔记、复习进度、书签都跟着换。
+     */
+    fun switchToPart(page: Int) {
+        if (page <= 0) return
+        val link = PartIndex.withPart(videoLink, page)
+        if (link == videoLink) return
+        setVideoLink(link)
+        videoBadge.text = shortLink(videoLink)
+        restartVideo()
     }
 
     /**

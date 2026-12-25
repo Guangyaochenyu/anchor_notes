@@ -96,6 +96,24 @@
                 android:textSize="11sp"
                 android:textColor="#5F6368" />
         </LinearLayout>
+
+        <!-- 倍速：点一下变快，长按变慢 -->
+        <TextView
+            android:id="@+id/speed_button"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|end"
+            android:layout_margin="8dp"
+            android:background="#B3FFFFFF"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingStart="8dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="3dp"
+            android:text="@string/speed_normal"
+            android:textColor="#1A73E8"
+            android:textSize="11sp" />
     </FrameLayout>
 
     <!-- 3% 拖动条：视频进度 -->

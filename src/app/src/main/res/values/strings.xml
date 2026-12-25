@@ -26,6 +26,7 @@
     <string name="note_marks">书签</string>
     <string name="note_mark_now">记下当前</string>
     <string name="note_export">导出</string>
+    <string name="speed_normal">1.0x</string>
     <string name="sample_title">排版示例：表格、图片、代码块都在这里</string>
     <string name="sample_close">关闭</string>
 </resources>
