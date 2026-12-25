@@ -86,7 +86,8 @@ object NoteReplays {
     )
 
     /** 时间戳那个标签：<span class="ts" data-t0="..." data-t1="...">[00:12]</span> */
-    private val TAG = Regex("<span class=\"ts\"[^>]*>(.*?)</span>")
+    // 时间戳和截图锚点的外壳都要拆掉：里面的东西留着
+    private val TAG = Regex("<span class=\"(?:ts|shot)\"[^>]*>(.*?)</span>")
 
     /**
      * 把笔记里的时间戳标签洗掉，留下人能看的文字。

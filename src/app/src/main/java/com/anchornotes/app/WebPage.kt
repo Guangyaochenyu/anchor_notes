@@ -46,6 +46,10 @@ object WebPage {
         "hr { border: none; border-top: 1px solid #c9ced4; margin: 1.5em 0; }\n" +
         "a { color: #1a4d8f; text-decoration: underline; text-underline-offset: 2px; }\n" +
         "img { width: 60%; max-width: 100%; display: block; margin: .9em auto; border: 1px solid #e4e4e7; }\n" +
+        // 截图锚点：图也能点，点一下跳回视频的那一刻
+        ".shot { display: block; }\n" +
+        ".shot img { cursor: pointer; }\n" +
+        ".shot:hover img { border-color: #1a4d8f; }\n" +
         // 时间戳是个入口：点一下就跳到视频的对应位置
         ".ts { color: #b3b3b3; font-size: .78em; margin-left: .4em; font-weight: normal;" +
         " cursor: pointer; border-bottom: 1px dotted #c9ced4; }\n" +

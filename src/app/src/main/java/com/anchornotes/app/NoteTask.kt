@@ -117,10 +117,14 @@ class NoteTask(
             onNote(stamped)
             return
         }
-        val result = NoteStamps.stamp(markdown, line.snapshot())
+        val snap = line.snapshot()
+        val result = NoteStamps.stamp(markdown, snap)
+        // 图也要接上时间：点图跳回那一刻，和点时间戳是同一条路
+        val shotTimes = HashMap<String, Long>()
+        for ((url, unit) in snap.images) shotTimes[url] = unit.startMs
         // 打好时间戳的那份才是现在这份笔记：
         // 页面显示它、存盘存它，复习和书签也从它抽片段。
-        stamped = result.markdown
+        stamped = ShotAnchor.attach(result.markdown, shotTimes)
         onNote(stamped)
         onDensity(result.density)
     }
